@@ -1,9 +1,9 @@
 # Nexa
 
-Nexa is a proposed personal knowledge and document intelligence assistant. This
-document is the initial product and technical design, **not an implementation**.
-The decisions below are recommendations for Product Owner review; implementation
-must not start until the design and technology choices are approved.
+Nexa is a personal knowledge and document intelligence assistant. This document
+records the initial product and technical design and the first implementation
+phase. The design is a starting point for Product Owner review, not a claim that
+all proposed capabilities are implemented.
 
 ## Product scope
 
@@ -125,18 +125,23 @@ must be disclosed before use.
 
 ## Evaluation design
 
-No evaluation dataset, tests, or results exist yet. The following is an
-implementation plan, not a report of measured performance.
+The first implementation phase adds a versioned synthetic retrieval dataset and
+a local SQLite FTS5 baseline runner. It measures retrieval precision, recall,
+reciprocal rank, unanswerable-query results, and cross-space leakage with
+per-case evidence.
+It does not yet measure answer quality, citations, agent/tool behavior, memory,
+context, end-to-end tasks, or provider failures. The output is a retrieval
+baseline only, not a claim about overall application quality.
 
-Create a versioned, synthetic, redistributable corpus with known source passages,
-page/location IDs, and at least two spaces containing deliberately overlapping
-terms and conflicting facts. Include answerable, unanswerable, multi-document,
-paraphrased, temporal, and adversarial prompt-injection cases; memory and long
-conversation cases; and malformed documents, blocked URLs, unavailable tools,
-and model/provider errors. Keep development cases separate from a held-out
-evaluation set; do not use private user documents by default. Each case records
-the allowed spaces, question, expected evidence/answer or abstention, acceptable
-tool sequence, and failure expectations as applicable.
+The current `retrieval-v1` dataset is synthetic and redistributable, with known
+passage IDs and two spaces containing conflicting budgets. Its cases cover
+answerable and unanswerable searches and retrieval of untrusted prompt-injection
+text. Expand future dataset versions to cover multi-document, paraphrased,
+temporal, memory and long-conversation questions; malformed documents, blocked
+URLs, unavailable tools, and model/provider errors. Keep development cases
+separate from a held-out evaluation set; do not use private user documents by
+default. Each case records the allowed spaces, question, expected evidence/answer
+or abstention, acceptable tool sequence, and failure expectations as applicable.
 
 Run the same dataset and configuration against explicit baselines: lexical
 retrieval alone versus any proposed retrieval enhancement; no-memory/recent
@@ -150,7 +155,7 @@ with no fabricated or missing results represented as successes.
 
 | Dimension | Proposed measurement |
 | --- | --- |
-| Retrieval | Recall@k and reciprocal rank against labeled relevant passages, plus cross-space leakage count. |
+| Retrieval | Precision@k, Recall@k and reciprocal rank against labeled relevant passages, plus cross-space leakage count. |
 | Answer and grounding | Expected fact coverage and unsupported-claim rate, scored against reference evidence; human review a documented sample and disagreements if a model judge is used. |
 | Citations | Citation validity (retrieved, in-scope, existing passage), claim-level support precision, and citation coverage for factual claims. |
 | Agent and tools | Correct tool/abstention choice, argument and scope validity, actual execution versus claimed execution, and bounded termination. |
@@ -162,6 +167,14 @@ execution as a release-blocking defect in the evaluated cases. Establish other
 thresholds from the first executed baseline and Product Owner review; report
 confidence and limitations rather than inventing targets or results. Automated
 metrics do not substitute for inspecting citations and qualitative failures.
+Run the current baseline from the repository root with
+`python -m nexa.evaluation`; select `--split development` to run development
+cases, `--top-k N` to change the retrieval cutoff, and `--output PATH` to save a
+JSON report. Reports include the dataset hash, code revision, working-tree
+status, run configuration, aggregate measurements, and per-case retrieved IDs.
+Run the focused automated tests with `python -m unittest discover -s tests`.
+These measurements describe only the included synthetic retrieval cases; they
+are not production quality guarantees.
 
 ## Incremental roadmap and risks
 
