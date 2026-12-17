@@ -77,7 +77,10 @@ class KnowledgeStore:
                         id TEXT PRIMARY KEY,
                         space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
                         title TEXT NOT NULL,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        source_type TEXT NOT NULL DEFAULT 'text',
+                        location TEXT,
+                        content_hash TEXT
                     );
                     CREATE TABLE IF NOT EXISTS chunks (
                         id TEXT PRIMARY KEY,
@@ -110,6 +113,18 @@ class KnowledgeStore:
                     END;
                     """
                 )
+                source_columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(sources)").fetchall()
+                }
+                if "source_type" not in source_columns:
+                    connection.execute(
+                        "ALTER TABLE sources ADD COLUMN source_type TEXT NOT NULL DEFAULT 'text'"
+                    )
+                if "location" not in source_columns:
+                    connection.execute("ALTER TABLE sources ADD COLUMN location TEXT")
+                if "content_hash" not in source_columns:
+                    connection.execute("ALTER TABLE sources ADD COLUMN content_hash TEXT")
         except sqlite3.OperationalError as error:
             if "fts5" in str(error).lower():
                 raise RuntimeError(
@@ -149,6 +164,9 @@ class KnowledgeStore:
         chunks: Sequence[str],
         source_id: str | None = None,
         chunk_ids: Sequence[str] | None = None,
+        source_type: str = "text",
+        location: str | None = None,
+        content_hash: str | None = None,
     ) -> str:
         """Persist a source and all of its ordered chunks in one transaction."""
         title = title.strip()
@@ -169,9 +187,18 @@ class KnowledgeStore:
             ).fetchone() is None:
                 raise KeyError(f"Unknown knowledge space: {space_id}")
             connection.execute(
-                "INSERT INTO sources (id, space_id, title, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (identifier, space_id, title, self._timestamp()),
+                "INSERT INTO sources "
+                "(id, space_id, title, created_at, source_type, location, content_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    identifier,
+                    space_id,
+                    title,
+                    self._timestamp(),
+                    source_type,
+                    location,
+                    content_hash,
+                ),
             )
             connection.executemany(
                 "INSERT INTO chunks (id, source_id, position, content) "
@@ -193,6 +220,34 @@ class KnowledgeStore:
         with self._connection() as connection:
             cursor = connection.execute("DELETE FROM sources WHERE id = ?", (source_id,))
         return cursor.rowcount > 0
+
+    def get_source(self, source_id: str) -> dict[str, str | None] | None:
+        """Return persisted source provenance, or None when it does not exist."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT id, space_id, title, created_at, source_type, location, content_hash
+                FROM sources WHERE id = ?
+                """,
+                (source_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_sources(self, space_id: str) -> list[dict[str, str | None]]:
+        """List sources for one known space in deterministic creation order."""
+        with self._connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM spaces WHERE id = ?", (space_id,)
+            ).fetchone() is None:
+                raise KeyError(f"Unknown knowledge space: {space_id}")
+            rows = connection.execute(
+                """
+                SELECT id, space_id, title, created_at, source_type, location, content_hash
+                FROM sources WHERE space_id = ? ORDER BY created_at, id
+                """,
+                (space_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def delete_space(self, space_id: str) -> bool:
         """Delete a space and cascade-delete all of its sources and chunks."""

@@ -5,5 +5,22 @@ features should import this package rather than depending on private modules.
 """
 
 from .storage import KnowledgeStore, SearchResult
+from .ingestion import (
+    IngestionResult,
+    chunk_text,
+    extract_html_text,
+    ingest_file,
+    ingest_text,
+    ingest_url,
+)
 
-__all__ = ["KnowledgeStore", "SearchResult"]
+__all__ = [
+    "KnowledgeStore",
+    "SearchResult",
+    "IngestionResult",
+    "chunk_text",
+    "extract_html_text",
+    "ingest_file",
+    "ingest_text",
+    "ingest_url",
+]
