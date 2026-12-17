@@ -1,5 +1,21 @@
 # Nexa
 
+## Project structure
+
+- `nexa/storage.py` implements knowledge spaces, sources, chunks, SQLite
+  persistence, FTS5 indexing, and explicit space-scoped search.
+- `nexa/evaluation.py` validates the versioned retrieval dataset and runs the
+  local lexical baseline with reproducibility metadata.
+- `evaluation/data/retrieval-v1.json` contains the synthetic corpus and labeled
+  retrieval cases.
+- `tests/test_storage.py` and `tests/test_evaluation.py` verify storage,
+  isolation, validation, metrics, and repeatability behavior.
+- `AGENTS.md` gives coding agents repository conventions and implementation
+  boundaries.
+
+For exact setup and development commands, see "Run the current baseline" below
+and the repository's `AGENTS.md`.
+
 Nexa is a personal knowledge and document intelligence assistant. This document
 records the initial product and technical design and the first implementation
 phase. The design is a starting point for Product Owner review, not a claim that

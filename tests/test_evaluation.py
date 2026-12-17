@@ -1,3 +1,5 @@
+"""Behavioral tests for retrieval dataset validation and reporting."""
+
 import unittest
 
 from nexa.evaluation import (

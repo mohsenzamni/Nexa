@@ -20,6 +20,7 @@ DEFAULT_DATASET = (
 
 
 def load_dataset(path: str | Path = DEFAULT_DATASET) -> dict[str, Any]:
+    """Load JSON and reject malformed corpus or case relationships."""
     dataset_path = Path(path)
     with dataset_path.open(encoding="utf-8") as file:
         dataset = json.load(file)
@@ -28,6 +29,7 @@ def load_dataset(path: str | Path = DEFAULT_DATASET) -> dict[str, Any]:
 
 
 def _validate_dataset(dataset: dict[str, Any]) -> None:
+    """Validate IDs and scopes before a case can influence stored results."""
     if not isinstance(dataset, dict):
         raise ValueError("Evaluation dataset must be a JSON object.")
     if not isinstance(dataset.get("version"), str) or not dataset["version"]:
@@ -109,6 +111,7 @@ def _validate_dataset(dataset: dict[str, Any]) -> None:
 
 
 def populate_corpus(store: KnowledgeStore, dataset: dict[str, Any]) -> None:
+    """Build an isolated SQLite corpus using identifiers from the dataset."""
     _validate_dataset(dataset)
     for space in dataset["corpus"]:
         store.create_space(space["name"], space["id"])
@@ -129,6 +132,7 @@ def evaluate_dataset(
     split: str = "evaluation",
     top_k: int = 3,
 ) -> dict[str, Any]:
+    """Run a split and calculate retrieval, isolation, and abstention metrics."""
     _validate_dataset(dataset)
     if top_k < 1:
         raise ValueError("top_k must be positive.")

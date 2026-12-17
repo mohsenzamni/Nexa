@@ -1,3 +1,5 @@
+"""Behavioral tests for knowledge-space storage and search isolation."""
+
 import tempfile
 import unittest
 from pathlib import Path

@@ -17,6 +17,8 @@ _MAX_RESULTS = 100
 
 @dataclass(frozen=True)
 class SearchResult:
+    """One FTS5 passage with source and knowledge-space provenance."""
+
     chunk_id: str
     source_id: str
     space_id: str
@@ -29,6 +31,8 @@ class KnowledgeStore:
     """Persist knowledge spaces and search their source passages locally."""
 
     def __init__(self, database_path: str | Path):
+        # ":memory:" uses a named shared-cache database so connections opened
+        # between operations can still observe the same data.
         supplied_path = str(database_path)
         self._uri = supplied_path == ":memory:"
         self.database_path = (
@@ -63,6 +67,7 @@ class KnowledgeStore:
             with self._connection() as connection:
                 connection.executescript(
                     """
+                    -- Knowledge spaces are the top-level isolation boundary.
                     CREATE TABLE IF NOT EXISTS spaces (
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
@@ -85,6 +90,7 @@ class KnowledgeStore:
                         space_id UNINDEXED,
                         content
                     );
+                    -- Keep the FTS index synchronized as source chunks change.
                     CREATE TRIGGER IF NOT EXISTS chunks_search_insert
                     AFTER INSERT ON chunks BEGIN
                         INSERT INTO chunk_search(chunk_id, space_id, content)
@@ -116,6 +122,7 @@ class KnowledgeStore:
         return datetime.now(timezone.utc).isoformat()
 
     def create_space(self, name: str, space_id: str | None = None) -> str:
+        """Create a named space and return its stable identifier."""
         name = name.strip()
         if not name:
             raise ValueError("Space name must not be empty.")
@@ -128,6 +135,7 @@ class KnowledgeStore:
         return identifier
 
     def list_spaces(self) -> list[dict[str, str]]:
+        """List spaces deterministically for UI or evaluation consumers."""
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT id, name, created_at FROM spaces ORDER BY created_at, id"
@@ -142,6 +150,7 @@ class KnowledgeStore:
         source_id: str | None = None,
         chunk_ids: Sequence[str] | None = None,
     ) -> str:
+        """Persist a source and all of its ordered chunks in one transaction."""
         title = title.strip()
         if not title:
             raise ValueError("Source title must not be empty.")
@@ -180,11 +189,13 @@ class KnowledgeStore:
         return identifier
 
     def delete_source(self, source_id: str) -> bool:
+        """Delete a source; its chunks and FTS rows are removed by cascades/triggers."""
         with self._connection() as connection:
             cursor = connection.execute("DELETE FROM sources WHERE id = ?", (source_id,))
         return cursor.rowcount > 0
 
     def delete_space(self, space_id: str) -> bool:
+        """Delete a space and cascade-delete all of its sources and chunks."""
         with self._connection() as connection:
             cursor = connection.execute("DELETE FROM spaces WHERE id = ?", (space_id,))
         return cursor.rowcount > 0
@@ -192,6 +203,7 @@ class KnowledgeStore:
     def search(
         self, query: str, space_ids: Sequence[str], limit: int = 5
     ) -> list[SearchResult]:
+        """Search only known selected spaces and return ranked passage provenance."""
         selected_spaces = tuple(dict.fromkeys(space_ids))
         if not selected_spaces:
             raise ValueError("Select at least one knowledge space to search.")
@@ -211,6 +223,7 @@ class KnowledgeStore:
             terms = re.findall(r"[^\W_]+", query, flags=re.UNICODE)
             if not terms:
                 return []
+            # Quote every extracted term so punctuation cannot alter FTS syntax.
             match_query = " OR ".join(f'"{term}"' for term in terms)
             rows = connection.execute(
                 f"""
