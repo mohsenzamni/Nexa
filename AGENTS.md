@@ -12,7 +12,7 @@ memory, and an agent loop are not implemented yet.
 
 - `nexa/`: importable Python package.
   - `storage.py`: SQLite schema, knowledge-space CRUD, source/chunk persistence,
-    FTS5 indexing, and space-scoped search.
+    FTS5 indexing, space-scoped search, conversations, summaries, and memory.
   - `evaluation.py`: dataset validation, corpus loading, retrieval metrics,
     reproducibility metadata, CLI, and JSON report generation.
 - `nexa/conversations.py`: bounded grounded answers with explicit provider

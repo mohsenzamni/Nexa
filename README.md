@@ -3,7 +3,8 @@
 ## Project structure
 
 - `nexa/storage.py` implements knowledge spaces, sources, chunks, SQLite
-  persistence, FTS5 indexing, and explicit space-scoped search.
+  persistence, FTS5 indexing, explicit space-scoped search, conversations,
+  compaction summaries, and provenance-linked scoped memory.
 - `nexa/evaluation.py` validates the versioned retrieval dataset and runs the
   local lexical baseline with reproducibility metadata.
 - `nexa/conversations.py` adds a bounded read-only conversation boundary with
