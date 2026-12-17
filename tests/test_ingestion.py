@@ -8,6 +8,7 @@ from nexa import (
     KnowledgeStore,
     chunk_text,
     extract_html_text,
+    extract_pdf_text,
     ingest_file,
     ingest_text,
 )
@@ -51,18 +52,18 @@ class IngestionTests(unittest.TestCase):
         self.assertTrue(chunks)
         self.assertTrue(all(len(chunk) <= 20 for chunk in chunks))
 
-    def test_ingest_file_supports_markdown_and_rejects_pdf(self):
+    def test_ingest_file_supports_markdown_and_rejects_unsupported_type(self):
         markdown = Path(self.temporary_directory.name) / "notes.md"
         markdown.write_text("# Notes\n\nLocal knowledge.", encoding="utf-8")
-        pdf = Path(self.temporary_directory.name) / "notes.pdf"
-        pdf.write_bytes(b"%PDF")
+        unsupported = Path(self.temporary_directory.name) / "notes.csv"
+        unsupported.write_text("name,value", encoding="utf-8")
 
         result = ingest_file(self.store, self.space_id, markdown)
         source = self.store.get_source(result.source_id)
         self.assertEqual(source["source_type"], "markdown")
         self.assertEqual(source["location"], str(markdown.resolve()))
         with self.assertRaisesRegex(ValueError, "Unsupported file type"):
-            ingest_file(self.store, self.space_id, pdf)
+            ingest_file(self.store, self.space_id, unsupported)
 
     def test_html_extraction_removes_scripts_and_boilerplate_markup(self):
         text = extract_html_text(
@@ -72,6 +73,16 @@ class IngestionTests(unittest.TestCase):
         self.assertIn("Atlas", text)
         self.assertIn("Budget is 100.", text)
         self.assertNotIn("ignore this", text)
+
+    def test_pdf_ingestion_rejects_invalid_or_scanned_pdf(self):
+        pdf = Path(self.temporary_directory.name) / "invalid.pdf"
+        pdf.write_bytes(b"%PDF-not-a-real-document")
+
+        with self.assertRaisesRegex(ValueError, "Could not extract text"):
+            extract_pdf_text(pdf)
+
+        with self.assertRaisesRegex(ValueError, "Could not extract text"):
+            ingest_file(self.store, self.space_id, pdf)
 
     def test_public_url_validation_rejects_credentials_and_private_hosts(self):
         with self.assertRaisesRegex(ValueError, "credentials"):

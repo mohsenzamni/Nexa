@@ -6,6 +6,9 @@
   persistence, FTS5 indexing, and explicit space-scoped search.
 - `nexa/evaluation.py` validates the versioned retrieval dataset and runs the
   local lexical baseline with reproducibility metadata.
+- `nexa/conversations.py` adds a bounded read-only conversation boundary with
+  explicit provider consent, explicit space selection, visible search calls,
+  and retrieved-passage citation validation.
 - `evaluation/data/retrieval-v1.json` contains the synthetic corpus and labeled
   retrieval cases.
 - `tests/test_storage.py` and `tests/test_evaluation.py` verify storage,

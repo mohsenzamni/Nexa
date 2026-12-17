@@ -9,17 +9,29 @@ from .ingestion import (
     IngestionResult,
     chunk_text,
     extract_html_text,
+    extract_pdf_text,
     ingest_file,
     ingest_text,
     ingest_url,
+)
+from .conversations import (
+    Citation,
+    GroundedAnswer,
+    GroundedConversationAgent,
+    ToolCall,
 )
 
 __all__ = [
     "KnowledgeStore",
     "SearchResult",
     "IngestionResult",
+    "Citation",
+    "GroundedAnswer",
+    "GroundedConversationAgent",
+    "ToolCall",
     "chunk_text",
     "extract_html_text",
+    "extract_pdf_text",
     "ingest_file",
     "ingest_text",
     "ingest_url",

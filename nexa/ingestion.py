@@ -106,17 +106,26 @@ def ingest_file(
     title: str | None = None,
     max_bytes: int = DEFAULT_MAX_TEXT_BYTES,
     max_chars: int = DEFAULT_MAX_CHARS,
+    max_pages: int = 1000,
 ) -> IngestionResult:
     """Read a bounded UTF-8 text or Markdown file and persist it."""
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"Source file does not exist: {path}")
-    if path.suffix.lower() not in {".txt", ".md", ".markdown"}:
-        raise ValueError("Unsupported file type. Nexa currently supports .txt and Markdown.")
+    if path.suffix.lower() not in {".txt", ".md", ".markdown", ".pdf"}:
+        raise ValueError(
+            "Unsupported file type. Nexa supports .txt, Markdown, and text-based PDF."
+        )
     if path.stat().st_size > max_bytes:
         raise ValueError(f"Source file exceeds the {max_bytes}-byte ingestion limit.")
-    text = path.read_text(encoding="utf-8-sig")
-    source_type = "markdown" if path.suffix.lower() in {".md", ".markdown"} else "text"
+
+    if path.suffix.lower() == ".pdf":
+        text = extract_pdf_text(path, max_pages=max_pages)
+        source_type = "pdf"
+    else:
+        text = path.read_text(encoding="utf-8-sig")
+        source_type = "markdown" if path.suffix.lower() in {".md", ".markdown"} else "text"
+
     return ingest_text(
         store,
         space_id,
@@ -165,6 +174,46 @@ def extract_html_text(page: str) -> str:
     text = parser.text()
     if not text:
         raise ValueError("The URL returned no extractable text.")
+    return text
+
+
+def extract_pdf_text(
+    file_path: str | Path,
+    *,
+    max_pages: int = 1000,
+) -> str:
+    """Extract text from a bounded text-based PDF with an optional PDF parser."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Source file does not exist: {path}")
+    if max_pages < 1:
+        raise ValueError("max_pages must be positive.")
+
+    try:
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            from PyPDF2 import PdfReader
+    except ImportError as error:
+        raise RuntimeError(
+            "Text-based PDF ingestion requires the 'pypdf' or 'PyPDF2' package."
+        ) from error
+
+    try:
+        reader = PdfReader(str(path))
+        if len(reader.pages) > max_pages:
+            raise ValueError(
+                f"PDF exceeds the {max_pages}-page ingestion limit."
+            )
+        pages = [page.extract_text() or "" for page in reader.pages]
+    except Exception as error:
+        raise ValueError(f"Could not extract text from PDF: {error}") from error
+
+    text = "\n\n".join(page.strip() for page in pages if page.strip())
+    if not text:
+        raise ValueError(
+            "PDF contains no extractable text. Scanned or image-only PDFs are unsupported."
+        )
     return text
 
 

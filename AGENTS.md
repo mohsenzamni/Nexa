@@ -15,6 +15,9 @@ memory, and an agent loop are not implemented yet.
     FTS5 indexing, and space-scoped search.
   - `evaluation.py`: dataset validation, corpus loading, retrieval metrics,
     reproducibility metadata, CLI, and JSON report generation.
+- `nexa/conversations.py`: bounded grounded answers with explicit provider
+    consent, explicit space selection, search tool visibility, and citation
+    validation.
   - `__init__.py`: public package exports for storage types.
 - `tests/`: `unittest` coverage for storage behavior and retrieval evaluation.
 - `evaluation/data/retrieval-v1.json`: synthetic, versioned retrieval corpus and
