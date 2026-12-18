@@ -26,13 +26,15 @@ LLM_TIMEOUT=30
 CONTEXT_BUDGET=1500
 ```
 
+For an existing installation, changing `.env.example` does not update your local `.env`. If it still selects `openai` with the example placeholder key, set `LLM_PROVIDER=fake` in `.env` and restart Nexa to use offline chat. To keep using an external provider, configure a valid key and a compatible endpoint; tool calling support is required.
+
 Environment variables take precedence over `.env`; `.env` values are defaults only. Nexa validates provider names, URLs, key presence for `openai`, timeout (0–300 seconds), and context budget (512–100000 tokens). Non-local provider URLs must use HTTPS. The OpenAI adapter uses Chat Completions function/tool calling; compatible endpoints that do not implement this optional feature will return a visible error. Provider failures never fall back to `fake`. Keys are not printed or included in errors. `.env` and other `.env.*` files are ignored by Git; `.env.example` contains no secret.
 
 ## End-to-end use
 
 1. Create a knowledge space, then add pasted text/Markdown, upload `.txt`, `.md`, `.markdown`, or `.pdf`, or import a public HTTP(S) page. Inspect source metadata and extracted passages; delete a source from its row. Deletion cascades to its chunks and FTS entries.
 2. Create a conversation in that space and ask a question. The agent can call only `search_knowledge` and `search_saved_memory`; it records and displays tools that actually ran, their query and result IDs, and inspectable source citations. Search is always limited in application code to the conversation's single selected space.
-3. Configure `LLM_PROVIDER=openai` to use a real provider. Before an external call, check the consent box. It covers the question, recent turns and applicable conversation summary, and any passages or saved memory returned by tools; the provider also receives Nexa's instructions and tool schemas. `fake` is deterministic and offline.
+3. Configure `LLM_PROVIDER=openai` to use a real provider. Before an external call, check the consent box. It covers the question, recent turns and applicable conversation summary, and any passages or saved memory returned by tools; the provider also receives Nexa's instructions and tool schemas. `fake` is deterministic and offline: it quotes a retrieved passage rather than synthesizing an answer. Long passages may be truncated to fit the context budget.
 4. Save memory only by using the explicit “Save memory” action. Inspect and delete memories or conversations in the interface. Conversation summaries retain the range of turns they cover and are context only, never source evidence.
 
 Plain text and Markdown are stored as extracted text in SQLite. PDF extraction requires `pypdf`; scanned/image-only PDFs are rejected (OCR is not implemented). File uploads are limited to 25 MB and PDF extraction to 1000 pages. URL ingestion allows public HTTP(S) only, rejects credentials and non-public DNS answers, pins each connection to an already-validated public address, revalidates every redirect, and limits response size, redirects, and timeout. URL import is synchronous.

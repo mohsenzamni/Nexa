@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from nexa.agent import AgentService
+from nexa.agent import AgentService, _estimate_tokens
 from nexa.providers import (
     FakeProvider,
     OpenAICompatibleProvider,
@@ -36,6 +36,27 @@ class ScriptedProvider:
 
 
 class ProviderConfigurationTests(unittest.TestCase):
+    def test_example_environment_uses_offline_provider_by_default(self):
+        example_env = Path(__file__).resolve().parents[1] / ".env.example"
+
+        config = ProviderConfig.from_env({}, env_file=example_env)
+
+        self.assertEqual(config.provider, "fake")
+        self.assertEqual(config.api_key, "")
+
+    def test_existing_env_keeps_its_provider_until_user_updates_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.write_text(
+                "LLM_PROVIDER=openai\nLLM_API_KEY=existing-test-key\n",
+                encoding="utf-8",
+            )
+
+            config = ProviderConfig.from_env({}, env_file=env_file)
+
+        self.assertEqual(config.provider, "openai")
+        self.assertEqual(config.api_key, "existing-test-key")
+
     def test_environment_overrides_dotenv_and_fake_needs_no_key(self):
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / ".env"
@@ -182,6 +203,91 @@ class AgentServiceTests(unittest.TestCase):
         self.assertEqual(result.citations[0].space_id, self.alpha)
         self.assertNotEqual(result.citations[0].source_id, self.beta_source)
         self.assertIn("[chunk:", result.text)
+
+    def test_fake_provider_receives_complete_first_passage_with_multiple_results(self):
+        source_id = self.store.add_source(
+            self.alpha,
+            "Principles",
+            [
+                "Zephyr agents follow three principles: keep the design simple.",
+                "Zephyr agents should make their decisions visible.",
+                "Zephyr agents need carefully designed tools.",
+                "Zephyr agents should use bounded execution.",
+                "Zephyr agents should validate evidence.",
+            ],
+        )
+        self.assertEqual(len(self.store.search("Zephyr agents", [self.alpha])), 5)
+
+        answer = AgentService(self.store, FakeProvider()).answer(
+            self.conversation, "Zephyr agents"
+        )
+
+        self.assertTrue(answer.grounded)
+        self.assertEqual(answer.citations[0].source_id, source_id)
+        self.assertIn(answer.citations[0].text, answer.text)
+
+    def test_tool_result_budget_is_utf8_safe_and_marks_truncation(self):
+        service = AgentService(self.store, FakeProvider(), context_budget=512)
+        messages = [{"role": "user", "content": "question"}]
+        text = 'ایران "\\\n' * 300
+        serialized, ids, error = service._serialize_tool_result(
+            messages,
+            {"passages": [{"chunk_id": "id", "title": "عنوان", "text": text}]},
+        )
+        passage = json.loads(serialized)["passages"][0]
+
+        self.assertIsNone(error)
+        self.assertEqual(ids, {"id"})
+        self.assertTrue(passage["truncated"])
+        self.assertTrue(text.startswith(passage["text"]))
+        self.assertLess(len(passage["text"]), len(text))
+        self.assertLessEqual(
+            len(serialized.encode("utf-8")),
+            4 * min(512 // 2, 512 - _estimate_tokens(messages) - 12),
+        )
+
+        response = FakeProvider().complete(
+            [{"role": "tool", "content": serialized}], []
+        )
+        self.assertIn("(passage truncated)", response.content)
+
+    def test_citation_must_reference_passage_sent_to_provider(self):
+        self.store.add_source(
+            self.alpha, "Many passages",
+            [f"Zephyr evidence {number}: " + "details " * 120 for number in range(5)],
+        )
+        results = self.store.search("Zephyr evidence", [self.alpha])
+        omitted_id = results[-1].chunk_id
+        provider = ScriptedProvider(
+            [
+                ProviderResponse(None, (
+                    ProviderToolCall("search", "search_knowledge", {"query": "Zephyr evidence"}),
+                )),
+                ProviderResponse(f"Claim [chunk:{omitted_id}]"),
+            ]
+        )
+
+        answer = AgentService(self.store, provider).answer(self.conversation, "Zephyr evidence")
+
+        self.assertIn(omitted_id, answer.tool_executions[0].result_ids)
+        self.assertFalse(answer.grounded)
+        self.assertEqual(answer.citations, ())
+        self.assertIn("No answer", answer.text)
+
+    def test_tool_failure_is_returned_to_provider(self):
+        provider = ScriptedProvider(
+            [
+                ProviderResponse(None, (
+                    ProviderToolCall("bad", "unknown", {"query": "Atlas"}),
+                )),
+                ProviderResponse("I could not search."),
+            ]
+        )
+        AgentService(self.store, provider).answer(self.conversation, "Atlas")
+        tool_message = next(
+            message for message in provider.messages[-1] if message["role"] == "tool"
+        )
+        self.assertEqual(json.loads(tool_message["content"])["error"], "Tool is not allowlisted.")
 
     def test_untrusted_resource_instructions_cannot_expand_scope(self):
         self.store.add_conversation_turn(self.conversation, "user", "Atlas budget")

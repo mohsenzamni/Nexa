@@ -86,7 +86,9 @@ class AgentService:
         executions: list[ToolExecution] = []
         errors: list[str] = []
         retrieved: dict[str, SearchResult] = {}
+        pending_passages: dict[str, SearchResult] = {}
         source_search_used = False
+        source_results_found = False
         memory_search_used = False
         started = time.monotonic()
         provider_response: ProviderResponse | None = None
@@ -102,6 +104,8 @@ class AgentService:
                 _tools_schema(),
                 timeout=remaining,
             )
+            retrieved.update(pending_passages)
+            pending_passages.clear()
             if not provider_response.tool_calls:
                 break
             assistant_calls = [
@@ -141,17 +145,24 @@ class AgentService:
                     executions.append(execution)
                     if execution.tool == "search_knowledge":
                         source_search_used = True
-                        for item in tool_result.get("passages", []):
-                            retrieved[str(item["chunk_id"])] = item["_result"]
+                        source_results_found |= bool(tool_result.get("passages"))
                     else:
                         memory_search_used = True
                 if error:
                     errors.append(error)
+                serialized, visible_ids, serialization_error = self._serialize_tool_result(
+                    messages, tool_result
+                )
+                if serialization_error:
+                    errors.append(serialization_error)
+                for item in tool_result.get("passages", []):
+                    if item["chunk_id"] in visible_ids:
+                        pending_passages[str(item["chunk_id"])] = item["_result"]
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": self._serialize_tool_result(messages, tool_result),
+                        "content": serialized,
                     }
                 )
             if call_count >= MAX_TOOL_CALLS and _ + 1 == MAX_ITERATIONS:
@@ -163,7 +174,7 @@ class AgentService:
             if provider_response and provider_response.content
             else ""
         )
-        if source_search_used and not retrieved:
+        if source_search_used and not source_results_found:
             return AgentAnswer(
                 "No supporting passages were found in the selected knowledge space.",
                 (),
@@ -360,75 +371,59 @@ class AgentService:
 
     def _serialize_tool_result(
         self, messages: Sequence[dict[str, object]], result: dict[str, object]
-    ) -> str:
-        public_result: dict[str, object]
-        if "passages" in result:
-            passages = [
-                {
+    ) -> tuple[str, set[str], str | None]:
+        if "error" in result:
+            return json.dumps(result, ensure_ascii=False), set(), None
+        key = "passages" if "passages" in result else "memories"
+        available_tokens = min(
+            self.context_budget // 2,
+            max(0, self.context_budget - _estimate_tokens(messages) - 12),
+        )
+        available_bytes = available_tokens * 4
+        entries: list[dict[str, object]] = []
+        visible_ids: set[str] = set()
+
+        def encode() -> str:
+            return json.dumps({key: entries}, ensure_ascii=False)
+
+        for item in result[key][:3]:
+            if key == "passages":
+                entry = {
                     "chunk_id": item["chunk_id"],
                     "title": str(item["title"])[:80],
                     "text": item["text"],
                 }
-                for item in result["passages"][:3]
-            ]
-            public_result = {"passages": passages}
-        else:
-            public_result = {
-                "memories": [
-                    {"id": item["id"], "text": item["text"]}
-                    for item in result.get("memories", [])[:3]
-                ]
-            }
-        available_tokens = min(
-            self.context_budget // 16,
-            max(0, self.context_budget - _estimate_tokens(messages) - 12),
-        )
-        available = available_tokens * 4
-        entries = public_result.get("passages", public_result.get("memories", []))
-        while entries:
-            metadata = [
-                {key: value for key, value in entry.items() if key != "text"}
-                for entry in entries
-            ]
-            overhead = len(
-                json.dumps(
-                    {"results": metadata},
-                    ensure_ascii=False,
-                )
-            )
-            if overhead <= available:
-                break
-            if len(entries) > 1:
-                entries.pop()
             else:
-                if "title" in entries[0]:
-                    entries[0]["title"] = ""
-                    continue
-                public_result = {
-                    "error": "Context budget cannot fit tool results."
-                }
-                entries = []
-        overhead = len(
-            json.dumps(
-                {
-                    "results": [
-                        {key: value for key, value in item.items() if key != "text"}
-                        for item in entries
-                    ]
-                },
-                ensure_ascii=False,
-            )
-        ) if entries else 0
-        text_budget = max(0, available - overhead)
-        if entries and "passages" in public_result:
-            each = max(0, text_budget // len(entries))
-            for entry in entries:
-                entry["text"] = str(entry["text"])[:each]
-        elif entries and "memories" in public_result:
-            each = max(0, text_budget // len(entries))
-            for entry in entries:
-                entry["text"] = str(entry["text"])[:each]
-        return json.dumps(public_result, ensure_ascii=False)
+                entry = {"id": item["id"], "text": item["text"]}
+            entries.append(entry)
+            if len(encode().encode("utf-8")) > available_bytes:
+                # Prefer complete higher-ranked passages to fragments of many.
+                if len(entries) > 1:
+                    entries.pop()
+                    break
+                text = str(entry["text"])
+                entry["truncated"] = True
+                low, high = 0, len(text)
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    entry["text"] = text[:middle]
+                    if len(encode().encode("utf-8")) <= available_bytes:
+                        low = middle
+                    else:
+                        high = middle - 1
+                entry["text"] = text[:low]
+                if not str(entry["text"]).strip() or len(encode().encode("utf-8")) > available_bytes:
+                    entries.pop()
+                if entries and key == "passages":
+                    visible_ids.add(str(entry["chunk_id"]))
+                break
+            if key == "passages":
+                visible_ids.add(str(entry["chunk_id"]))
+
+        if result[key] and not entries:
+            error = "Context budget cannot fit tool results."
+            return json.dumps({"error": error}), set(), error
+        return encode(), visible_ids, None
 
 
 def _estimate_tokens(messages: Sequence[dict[str, object]]) -> int:

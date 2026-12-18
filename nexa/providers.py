@@ -308,14 +308,16 @@ class FakeProvider:
                 memory_results.extend(parsed.get("memories", []))
         if results:
             first = results[0]
+            suffix = " (passage truncated)" if first.get("truncated") else ""
             return ProviderResponse(
-                f'The retrieved passage says: "{first["text"]}" '
+                f'The retrieved passage says: "{first["text"]}"{suffix} '
                 f'[chunk:{first["chunk_id"]}]'
             )
         if memory_results:
+            suffix = " (memory truncated)" if memory_results[0].get("truncated") else ""
             return ProviderResponse(
                 "I found a saved-memory note, but it is not source evidence: "
-                f'{memory_results[0]["text"]}'
+                f'{memory_results[0]["text"]}{suffix}'
             )
         return ProviderResponse(
             "I couldn't find supporting passages in the selected knowledge space."

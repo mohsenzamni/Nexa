@@ -151,6 +151,77 @@ class LocalWebApplicationTests(unittest.TestCase):
         _, memories = self.request("GET", f"/api/spaces/{space_id}/memories")
         self.assertEqual(memories["memories"], [])
 
+    def test_pdf_and_url_uploads_are_searchable_in_a_conversation(self):
+        from nexa.ingestion import ingest_text
+
+        _, created = self.request("POST", "/api/spaces", {"name": "Research"})
+        space_id = created["space"]["id"]
+
+        def index_pdf(store, selected_space, path, **kwargs):
+            return ingest_text(
+                store,
+                selected_space,
+                kwargs["title"],
+                "The Atlas policy allows a 30-day return period.",
+                source_type="pdf",
+                location=kwargs["source_location"],
+            )
+
+        def index_url(store, selected_space, url, **kwargs):
+            return ingest_text(
+                store,
+                selected_space,
+                "Atlas policy web page",
+                "The Atlas policy covers returns within 30 days.",
+                source_type="url",
+                location=url,
+            )
+
+        with patch("nexa.web.ingest_file", side_effect=index_pdf), patch(
+            "nexa.web.ingest_url", side_effect=index_url
+        ):
+            status, pdf_result = self.request(
+                "POST",
+                f"/api/spaces/{space_id}/sources",
+                {
+                    "kind": "file",
+                    "filename": "policy.pdf",
+                    "content_base64": base64.b64encode(b"mocked PDF").decode("ascii"),
+                },
+            )
+            self.assertEqual(status, 201)
+            status, url_result = self.request(
+                "POST",
+                f"/api/spaces/{space_id}/sources",
+                {"kind": "url", "url": "https://example.test/atlas-policy"},
+            )
+            self.assertEqual(status, 201)
+
+        _, conversation_result = self.request(
+            "POST",
+            f"/api/spaces/{space_id}/conversations",
+            {"title": "Atlas policy"},
+        )
+        conversation_id = conversation_result["conversation"]["id"]
+        status, answer = self.request(
+            "POST",
+            f"/api/conversations/{conversation_id}/messages",
+            {"question": "What is the Atlas policy?"},
+        )
+
+        self.assertEqual(status, 200)
+        self.assertTrue(answer["grounded"])
+        self.assertEqual(len(answer["citations"]), 1)
+        self.assertIn(
+            answer["citations"][0]["source_id"],
+            {
+                pdf_result["ingestion"]["source_id"],
+                url_result["ingestion"]["source_id"],
+            },
+        )
+        _, sources = self.request("GET", f"/api/spaces/{space_id}/sources")
+        self.assertEqual(len(sources["sources"]), 2)
+
     def test_upload_accepts_files_larger_than_five_megabytes(self):
         space_id = self.store.create_space("Large upload")
         file_data = b"x" * (5 * 1024 * 1024 + 1)
