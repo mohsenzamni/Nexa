@@ -152,12 +152,20 @@ activemq-data/
 # Environments
 .env
 .envrc
+.env.*
+!.env.example
 .venv
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Local Nexa databases and journals
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
 
 # Conda environments
 conda-meta/

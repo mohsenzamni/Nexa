@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nexa — Personal Knowledge</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">LOCAL KNOWLEDGE ASSISTANT</p>
+      <h1>Nexa</h1>
+    </div>
+    <p id="provider-status" class="provider-status">Loading configuration…</p>
+  </header>
+  <main>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <section class="space-panel panel">
+      <div>
+        <label for="space-select">Knowledge space</label>
+        <select id="space-select"></select>
+      </div>
+      <form id="create-space-form" class="inline-form">
+        <label class="sr-only" for="new-space-name">New space name</label>
+        <input id="new-space-name" maxlength="200" placeholder="New space name" required>
+        <button type="submit">Create space</button>
+      </form>
+      <div class="inline-actions">
+        <button id="rename-space" class="secondary">Rename</button>
+        <button id="delete-space" class="danger">Delete space</button>
+      </div>
+    </section>
+
+    <div id="workspace" class="workspace" hidden>
+      <section class="panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">COLLECTION</p><h2>Resources</h2></div>
+        </div>
+        <div class="resource-grid">
+          <form id="text-form" class="ingest-form">
+            <h3>Add text or Markdown</h3>
+            <label for="text-title">Title</label>
+            <input id="text-title" maxlength="500" required>
+            <label for="text-content">Content</label>
+            <textarea id="text-content" rows="5" required></textarea>
+            <button type="submit">Save resource</button>
+          </form>
+          <form id="file-form" class="ingest-form">
+            <h3>Upload a file</h3>
+            <label for="resource-file">TXT, Markdown, or text-based PDF (25 MB max)</label>
+            <input id="resource-file" type="file" accept=".txt,.md,.markdown,.pdf" required>
+            <button type="submit">Upload resource</button>
+          </form>
+          <form id="url-form" class="ingest-form">
+            <h3>Import a public page</h3>
+            <label for="resource-url">Public HTTP(S) URL</label>
+            <input id="resource-url" type="url" required>
+            <button type="submit">Import page</button>
+          </form>
+        </div>
+        <p class="muted">Scanned PDFs, private pages, and unsupported files are rejected. URL import only fetches public HTTP(S) destinations.</p>
+        <div id="sources-list" class="item-list"></div>
+        <div id="source-detail" class="detail"></div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">CONVERSATIONS</p><h2>Ask Nexa</h2></div>
+          <button id="new-conversation">New conversation</button>
+        </div>
+        <div id="conversations-list" class="item-list compact"></div>
+        <div id="chat-panel" hidden>
+          <h3 id="conversation-title"></h3>
+          <div id="chat-history" class="chat-history" aria-live="polite"></div>
+          <form id="chat-form">
+            <label for="question">Your question</label>
+            <textarea id="question" rows="3" maxlength="20000" required></textarea>
+            <label id="consent-row" class="consent-row" hidden>
+              <input id="provider-consent" type="checkbox">
+              I consent to send this question, recent conversation context, and any retrieved passages to the configured external provider.
+            </label>
+            <p id="provider-disclosure" class="muted"></p>
+            <button type="submit">Send question</button>
+          </form>
+          <div id="run-details"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <div><p class="eyebrow">USER-CONTROLLED</p><h2>Saved memory</h2></div>
+        </div>
+        <p class="muted">Only notes you explicitly save here are stored as memory. Memory is context, not source evidence.</p>
+        <form id="memory-form" class="inline-form">
+          <label class="sr-only" for="memory-text">Memory note</label>
+          <input id="memory-text" maxlength="10000" placeholder="A note to remember in this space" required>
+          <button type="submit">Save memory</button>
+        </form>
+        <div id="memories-list" class="item-list"></div>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <p>Data stays in local SQLite unless you consent to an external provider call. SQLite files are not encrypted by Nexa.</p>
+  </footer>
+</body>
+</html>

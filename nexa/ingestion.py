@@ -6,18 +6,13 @@ from dataclasses import dataclass
 import hashlib
 import html
 from html.parser import HTMLParser
+import http.client
 import ipaddress
+from email.message import Message
 import socket
 from pathlib import Path
 import re
 from urllib.parse import urljoin, urlsplit
-from urllib.request import (
-    Request,
-    build_opener,
-    HTTPHandler,
-    HTTPSHandler,
-    HTTPRedirectHandler,
-)
 import ssl
 
 from .storage import KnowledgeStore
@@ -104,6 +99,7 @@ def ingest_file(
     file_path: str | Path,
     *,
     title: str | None = None,
+    source_location: str | None = None,
     max_bytes: int = DEFAULT_MAX_TEXT_BYTES,
     max_chars: int = DEFAULT_MAX_CHARS,
     max_pages: int = 1000,
@@ -133,7 +129,7 @@ def ingest_file(
         text,
         max_chars=max_chars,
         source_type=source_type,
-        location=str(path.resolve()),
+        location=source_location or str(path.resolve()),
     )
 
 
@@ -217,20 +213,7 @@ def extract_pdf_text(
     return text
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
-    def redirect_request(
-        self,
-        req: Request,
-        fp: object,
-        code: int,
-        msg: str,
-        headers: object,
-        newurl: str,
-    ) -> None:
-        return None
-
-
-def _validate_public_url(url: str) -> tuple[str, str, int]:
+def _resolve_public_url(url: str) -> tuple[str, str, int, tuple[str, ...]]:
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"}:
         raise ValueError("Only HTTP(S) URLs are supported.")
@@ -242,15 +225,119 @@ def _validate_public_url(url: str) -> tuple[str, str, int]:
     host = parts.hostname
     port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
-        addresses = {result[4][0] for result in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        addresses = tuple(dict.fromkeys(
+            result[4][0]
+            for result in socket.getaddrinfo(
+                host, port, type=socket.SOCK_STREAM
+            )
+        ))
     except socket.gaierror as error:
-        raise ValueError(f"Could not resolve URL host: {host}") from error
+        raise ValueError("Could not resolve URL host.") from error
     if not addresses:
-        raise ValueError(f"Could not resolve URL host: {host}")
+        raise ValueError("Could not resolve URL host.")
     for address in addresses:
         if not ipaddress.ip_address(address).is_global:
             raise ValueError("URL host resolves to a non-public address.")
-    return parts.scheme, host, port
+    return parts.scheme, host, port, addresses
+
+
+def _validate_public_url(url: str) -> tuple[str, str, int]:
+    """Validate a URL and return its origin (kept for caller compatibility)."""
+    scheme, host, port, _ = _resolve_public_url(url)
+    return scheme, host, port
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, address: str, timeout: int) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._validated_address = address
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self._validated_address, self.port), self.timeout
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        address: str,
+        timeout: int,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._validated_address = address
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection(
+            (self._validated_address, self.port), self.timeout
+        )
+        try:
+            self.sock = self._context.wrap_socket(
+                raw_socket, server_hostname=self.host
+            )
+        except Exception:
+            raw_socket.close()
+            raise
+
+
+def _fetch_public_page(
+    url: str, addresses: tuple[str, ...], timeout_seconds: int, max_bytes: int
+) -> tuple[int, str, str | None, bytes]:
+    parts = urlsplit(url)
+    scheme = parts.scheme
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    host_header = f"[{host}]" if ":" in host else host
+    if port != (443 if scheme == "https" else 80):
+        host_header += f":{port}"
+    last_error: OSError | http.client.HTTPException | None = None
+    for address in addresses:
+        connection: http.client.HTTPConnection
+        if scheme == "https":
+            connection = _PinnedHTTPSConnection(
+                host,
+                port,
+                address,
+                timeout_seconds,
+                ssl.create_default_context(),
+            )
+        else:
+            connection = _PinnedHTTPConnection(host, port, address, timeout_seconds)
+        try:
+            connection.request(
+                "GET",
+                target,
+                headers={
+                    "Host": host_header,
+                    "User-Agent": "Nexa/1.0",
+                    "Accept": "text/html",
+                    "Connection": "close",
+                },
+            )
+            response = connection.getresponse()
+            content_type = response.getheader("Content-Type", "")
+            body = (
+                b""
+                if response.status in {301, 302, 303, 307, 308}
+                else response.read(max_bytes + 1)
+            )
+            return (
+                response.status,
+                content_type,
+                response.getheader("Location"),
+                body,
+            )
+        except (OSError, http.client.HTTPException) as error:
+            last_error = error
+        finally:
+            connection.close()
+    raise ValueError("Could not fetch URL (connection or TLS error).") from last_error
 
 
 def ingest_url(
@@ -267,58 +354,49 @@ def ingest_url(
     """Fetch and persist one public HTTP(S) HTML page with bounded resources."""
     if timeout_seconds < 1:
         raise ValueError("timeout_seconds must be positive.")
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be positive.")
     if max_redirects < 0:
         raise ValueError("max_redirects cannot be negative.")
 
     current_url = url
-    response = None
-    opener = build_opener(
-        HTTPHandler(),
-        HTTPSHandler(context=ssl.create_default_context()),
-        _NoRedirectHandler(),
-    )
+    page = b""
+    charset = "utf-8"
+    final_host = ""
     for redirect_count in range(max_redirects + 1):
-        scheme, host, port = _validate_public_url(current_url)
-        del scheme, port
-        request = Request(
-            current_url,
-            headers={"User-Agent": "Nexa/1.0", "Accept": "text/html"},
+        scheme, host, _, addresses = _resolve_public_url(current_url)
+        status, content_type, location, page = _fetch_public_page(
+            current_url, addresses, timeout_seconds, max_bytes
         )
-        try:
-            response = opener.open(request, timeout=timeout_seconds)
-            status = getattr(response, "status", response.getcode())
-            if status in {301, 302, 303, 307, 308}:
-                if redirect_count == max_redirects:
-                    raise ValueError("URL exceeded the redirect limit.")
-                location = response.headers.get("Location")
-                if not location:
-                    raise ValueError("Redirect response did not provide a Location header.")
-                current_url = urljoin(current_url, location)
-                response.close()
-                continue
-            content_type = response.headers.get_content_type()
-            if content_type != "text/html":
-                raise ValueError("URL did not return an HTML document.")
-            page = response.read(max_bytes + 1)
-            if len(page) > max_bytes:
-                raise ValueError(f"URL exceeded the {max_bytes}-byte ingestion limit.")
-            break
-        except (OSError, ssl.SSLError) as error:
-            raise ValueError(f"Could not fetch URL: {error}") from error
+        if status in {301, 302, 303, 307, 308}:
+            if redirect_count == max_redirects:
+                raise ValueError("URL exceeded the redirect limit.")
+            if not location:
+                raise ValueError("Redirect response did not provide a Location header.")
+            current_url = urljoin(current_url, location)
+            continue
+        if status < 200 or status >= 300:
+            raise ValueError(f"URL request failed (HTTP {status}).")
+        message = Message()
+        message["content-type"] = content_type
+        if message.get_content_type() != "text/html":
+            raise ValueError("URL did not return an HTML document.")
+        if len(page) > max_bytes:
+            raise ValueError(f"URL exceeded the {max_bytes}-byte ingestion limit.")
+        charset = message.get_content_charset() or "utf-8"
+        final_host = host
+        break
     else:
         raise ValueError("URL exceeded the redirect limit.")
 
-    charset = response.headers.get_content_charset() or "utf-8"
     try:
         page_text = page.decode(charset)
     except (LookupError, UnicodeDecodeError) as error:
         raise ValueError("URL returned text with an unsupported encoding.") from error
-    finally:
-        response.close()
 
     text = extract_html_text(page_text)
     inferred_title = re.search(r"<title[^>]*>(.*?)</title>", page_text, re.I | re.S)
-    page_title = title or (html.unescape(re.sub(r"\s+", " ", inferred_title.group(1))).strip() if inferred_title else host)
+    page_title = title or (html.unescape(re.sub(r"\s+", " ", inferred_title.group(1))).strip() if inferred_title else final_host)
     return ingest_text(
         store,
         space_id,

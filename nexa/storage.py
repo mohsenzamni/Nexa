@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -38,6 +39,7 @@ class ConversationTurn:
     text: str
     position: int
     created_at: str
+    activity: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,11 @@ class KnowledgeStore:
                         turn_end INTEGER NOT NULL,
                         created_at TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS conversation_turn_activity (
+                        turn_id TEXT PRIMARY KEY
+                            REFERENCES conversation_turns(id) ON DELETE CASCADE,
+                        data TEXT NOT NULL
+                    );
                     CREATE TABLE IF NOT EXISTS memories (
                         id TEXT PRIMARY KEY,
                         space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
@@ -244,6 +251,17 @@ class KnowledgeStore:
                 "SELECT id, name, created_at FROM spaces ORDER BY created_at, id"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def rename_space(self, space_id: str, name: str) -> bool:
+        """Rename a known space without changing its stable identifier."""
+        name = name.strip()
+        if not name:
+            raise ValueError("Space name must not be empty.")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE spaces SET name = ? WHERE id = ?", (name, space_id)
+            )
+        return cursor.rowcount > 0
 
     def add_source(
         self,
@@ -337,6 +355,63 @@ class KnowledgeStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_source_chunks(self, source_id: str) -> list[dict[str, str | int]]:
+        """Return ordered extracted passages for one source."""
+        with self._connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM sources WHERE id = ?", (source_id,)
+            ).fetchone() is None:
+                raise KeyError(f"Unknown source: {source_id}")
+            rows = connection.execute(
+                "SELECT id, position, content FROM chunks "
+                "WHERE source_id = ? ORDER BY position",
+                (source_id,),
+            ).fetchall()
+        return [
+            {"id": row["id"], "position": row["position"], "text": row["content"]}
+            for row in rows
+        ]
+
+    def get_chunk_in_scope(
+        self, chunk_id: str, space_ids: Sequence[str]
+    ) -> SearchResult | None:
+        """Revalidate a passage and its provenance against an explicit scope."""
+        selected_spaces = tuple(dict.fromkeys(space_ids))
+        if not selected_spaces:
+            raise ValueError("Select at least one knowledge space to inspect a passage.")
+        if len(selected_spaces) > 100:
+            raise ValueError("A request can include at most 100 knowledge spaces.")
+        with self._connection() as connection:
+            existing = connection.execute(
+                f"SELECT id FROM spaces WHERE id IN "
+                f"({','.join('?' for _ in selected_spaces)})",
+                selected_spaces,
+            ).fetchall()
+            if len(existing) != len(selected_spaces):
+                raise KeyError("One or more selected knowledge spaces do not exist.")
+            row = connection.execute(
+                """
+                SELECT chunks.id AS chunk_id, sources.id AS source_id,
+                       sources.space_id, sources.title, chunks.content
+                FROM chunks
+                JOIN sources ON sources.id = chunks.source_id
+                WHERE chunks.id = ?
+                  AND sources.space_id IN
+                    ({})
+                """.format(",".join("?" for _ in selected_spaces)),
+                (chunk_id, *selected_spaces),
+            ).fetchone()
+        if row is None:
+            return None
+        return SearchResult(
+            chunk_id=row["chunk_id"],
+            source_id=row["source_id"],
+            space_id=row["space_id"],
+            title=row["title"],
+            text=row["content"],
+            score=0.0,
+        )
+
     def delete_space(self, space_id: str) -> bool:
         """Delete a space and cascade-delete all of its sources and chunks."""
         with self._connection() as connection:
@@ -402,6 +477,7 @@ class KnowledgeStore:
         role: str,
         text: str,
         turn_id: str | None = None,
+        activity: dict[str, object] | None = None,
     ) -> str:
         """Append a user or assistant turn to a conversation."""
         role = role.strip().lower()
@@ -436,6 +512,15 @@ class KnowledgeStore:
                     self._timestamp(),
                 ),
             )
+            if activity is not None:
+                connection.execute(
+                    "INSERT INTO conversation_turn_activity (turn_id, data) "
+                    "VALUES (?, ?)",
+                    (
+                        identifier,
+                        json.dumps(activity, ensure_ascii=False),
+                    ),
+                )
         return identifier
 
     def list_conversation_turns(
@@ -453,15 +538,26 @@ class KnowledgeStore:
             rows = connection.execute(
                 """
                 SELECT t.id, t.conversation_id, c.space_id, t.role, t.text,
-                       t.position, t.created_at
+                       t.position, t.created_at, a.data AS activity
                 FROM conversation_turns t
                 JOIN conversations c ON c.id = t.conversation_id
+                LEFT JOIN conversation_turn_activity a ON a.turn_id = t.id
                 WHERE t.conversation_id = ?
                 ORDER BY t.position
                 """,
                 (conversation_id,),
             ).fetchall()
-        return [ConversationTurn(**dict(row)) for row in rows]
+        result: list[ConversationTurn] = []
+        for row in rows:
+            data = dict(row)
+            activity = data.pop("activity")
+            result.append(
+                ConversationTurn(
+                    **data,
+                    activity=json.loads(activity) if activity is not None else None,
+                )
+            )
+        return result
 
     def compact_conversation(
         self,

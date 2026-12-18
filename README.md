@@ -1,29 +1,64 @@
 # Nexa
 
+Nexa is a local personal-knowledge application: organize text, Markdown, text-based PDFs, and public web pages into knowledge spaces, then chat with a bounded agent that can search the selected space and cite retrieved passages. SQLite and FTS5 stay local; an OpenAI-compatible provider is optional and receives data only after explicit consent.
+
+## Run locally
+
+Requires Python 3.10+ and SQLite built with FTS5. On Windows, from the repository root:
+
+```powershell
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+.\.venv\Scripts\python.exe -m nexa
+```
+
+Open `http://127.0.0.1:8000`. Nexa creates its database at `~/.nexa/nexa.sqlite3` (on Windows, under the user profile). Use `--port` or `--database` to override those defaults. The server refuses non-loopback bind addresses and does not provide multi-user authentication.
+
+`LLM_PROVIDER=fake` is the default and works offline without a key. To configure an OpenAI-compatible service, edit the ignored local `.env` or set environment variables:
+
+```dotenv
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api.avalai.ir/v1
+LLM_API_KEY=replace-with-your-own-key
+LLM_MODEL=gpt-4o-mini
+LLM_TIMEOUT=30
+CONTEXT_BUDGET=1500
+```
+
+Environment variables take precedence over `.env`; `.env` values are defaults only. Nexa validates provider names, URLs, key presence for `openai`, timeout (0–300 seconds), and context budget (512–100000 tokens). Non-local provider URLs must use HTTPS. The OpenAI adapter uses Chat Completions function/tool calling; compatible endpoints that do not implement this optional feature will return a visible error. Provider failures never fall back to `fake`. Keys are not printed or included in errors. `.env` and other `.env.*` files are ignored by Git; `.env.example` contains no secret.
+
+## End-to-end use
+
+1. Create a knowledge space, then add pasted text/Markdown, upload `.txt`, `.md`, `.markdown`, or `.pdf`, or import a public HTTP(S) page. Inspect source metadata and extracted passages; delete a source from its row. Deletion cascades to its chunks and FTS entries.
+2. Create a conversation in that space and ask a question. The agent can call only `search_knowledge` and `search_saved_memory`; it records and displays tools that actually ran, their query and result IDs, and inspectable source citations. Search is always limited in application code to the conversation's single selected space.
+3. Configure `LLM_PROVIDER=openai` to use a real provider. Before an external call, check the consent box. It covers the question, recent turns and applicable conversation summary, and any passages or saved memory returned by tools; the provider also receives Nexa's instructions and tool schemas. `fake` is deterministic and offline.
+4. Save memory only by using the explicit “Save memory” action. Inspect and delete memories or conversations in the interface. Conversation summaries retain the range of turns they cover and are context only, never source evidence.
+
+Plain text and Markdown are stored as extracted text in SQLite. PDF extraction requires `pypdf`; scanned/image-only PDFs are rejected (OCR is not implemented). File uploads are limited to 25 MB and PDF extraction to 1000 pages. URL ingestion allows public HTTP(S) only, rejects credentials and non-public DNS answers, pins each connection to an already-validated public address, revalidates every redirect, and limits response size, redirects, and timeout. URL import is synchronous.
+
+The local interface escapes untrusted content with DOM text nodes. The server binds to loopback, checks browser origins for state-changing requests, sends restrictive security headers, and does not log prompts, documents, provider responses, or keys. Spaces are logical data-scoping boundaries, not separate accounts. SQLite and local backups are not encrypted by Nexa; another process running as the same OS user can read them. External providers receive the context described above and may retain or process it under their own terms.
+
 ## Project structure
 
 - `nexa/storage.py` implements knowledge spaces, sources, chunks, SQLite
   persistence, FTS5 indexing, explicit space-scoped search, conversations,
   compaction summaries, and provenance-linked scoped memory.
+- `nexa/ingestion.py` supports bounded text/Markdown/PDF ingestion and public URL
+  ingestion with connection-pinned destination validation.
+- `nexa/providers.py`, `nexa/agent.py`, and `nexa/web.py` implement provider
+  configuration, a bounded read-only tool loop, and the local HTTP interface.
+- `nexa/static/` contains the escaped, server-served interface.
 - `nexa/evaluation.py` validates the versioned retrieval dataset and runs the
   local lexical baseline with reproducibility metadata.
-- `nexa/conversations.py` adds a bounded read-only conversation boundary with
-  explicit provider consent, explicit space selection, visible search calls,
-  and retrieved-passage citation validation.
+- `nexa/conversations.py` retains the original one-shot grounded conversation
+  boundary; the web application uses the separate iterative agent service.
 - `evaluation/data/retrieval-v1.json` contains the synthetic corpus and labeled
   retrieval cases.
 - `tests/test_storage.py` and `tests/test_evaluation.py` verify storage,
   isolation, validation, metrics, and repeatability behavior.
 - `AGENTS.md` gives coding agents repository conventions and implementation
   boundaries.
-
-For exact setup and development commands, see "Run the current baseline" below
-and the repository's `AGENTS.md`.
-
-Nexa is a personal knowledge and document intelligence assistant. This document
-records the initial product and technical design and the first implementation
-phase. The design is a starting point for Product Owner review, not a claim that
-all proposed capabilities are implemented.
 
 ## Product scope
 
@@ -33,37 +68,34 @@ should support study, work, project documentation, summaries, and comparisons
 over time. An answer must distinguish cited facts, labeled inferences, and
 information not found; it must not invent citations or report unexecuted actions.
 
-### Proposed MVP
+### Current application boundaries
 
 - Create, rename, and delete spaces; inspect and delete their sources and
-  conversations. Searches and chats use one explicitly selected space by default.
-  Cross-space retrieval requires an explicit selection of each additional space
-  for that request, never an implicit fallback.
+  conversations. Each conversation belongs to one explicitly selected space;
+  there is no cross-space fallback.
 - Ingest text, Markdown, text-based PDF, and public HTTP(S) article URLs. Show
   ingestion status, errors, source metadata, and extracted text. Scanned PDFs,
   authentication-protected pages, and unsupported or failed extraction must be
   reported rather than silently treated as successful.
-- Search source passages and ask questions, summarize, or compare sources.
-  Answers link each factual claim to real passages, with document title and
-  page where available, or URL and passage for web sources. Users can inspect
-  the original source or extracted passage.
+- Search source passages, inspect extracted passages, and ask questions.
+  Returned citation IDs are checked against passages retrieved in the current
+  request and still present in the selected space. This ID validation does not
+  prove that the passage supports every claim in the answer.
 - Retain conversations and explicitly scoped, provenance-linked memory across
   sessions. Let users inspect and delete memory. Use bounded context and
   conversation compaction without silently promoting a summary to source
   evidence.
-- Provide a bounded agent that can choose to search, retrieve permitted memory,
-  or answer/abstain. Tool use and failures are visible; tools cannot modify or
-  delete data on the agent's behalf. User-initiated writes require explicit UI
-  actions.
-- Include a reproducible evaluation suite and local report covering retrieval,
-  answers, citations, agent behavior, memory, context, end-to-end outcomes, and
-  failures. Reports distinguish measured results from targets and show run
-  configuration.
+- Provide a bounded agent that can choose to search sources, search permitted
+  saved memory, or answer without retrieval. Tool use and failures are visible;
+  tools cannot modify or delete data on the agent's behalf.
+- Keep the implemented reproducible retrieval evaluation suite and local report
+  for the versioned synthetic corpus. It reports retrieval metrics and cross-space
+  leakage; it does not claim answer quality, provider behavior, or end-to-end
+  application success.
 
-Out of MVP: multi-user accounts and sharing, mobile clients, collaboration,
+Not implemented: multi-user accounts and sharing, mobile clients, collaboration,
 automatic crawling, OCR, arbitrary agent browsing or code execution, autonomous
-writes, and enterprise-scale deployment. These can be reconsidered based on
-evidence rather than built in advance.
+writes, or enterprise-scale deployment.
 
 ### Assumptions and questions for review
 
@@ -89,11 +121,11 @@ the stack has already been validated.
 | --- | --- | --- |
 | Application language | Python has a mature document/AI ecosystem and is the preferred candidate; TypeScript offers end-to-end typing and a strong web ecosystem but would require more integration work for Python-oriented processing. | Python for backend and evaluation; revisit if profiling or team needs justify it. |
 | Interface | A server-rendered web UI keeps deployment and state simple; a separate React SPA provides richer interaction but adds a toolchain and API surface; desktop packaging adds distribution complexity. | Local server-rendered web UI, with progressively enhanced interactions where needed. |
-| Web/API | FastAPI provides typed request validation, an explicit API, and common Python tooling; Django provides more built-in administration but more framework surface for this single-user MVP; a minimal framework offers less structure. | FastAPI with server-rendered templates; keep domain logic independent of HTTP. |
+| Web/API | FastAPI provides typed request validation and common tooling; a stdlib server avoids framework dependencies for this single-user MVP. | Implemented stdlib loopback HTTP API plus escaped static UI; domain logic remains outside the HTTP module. |
 | Storage | SQLite is local, transactional, inexpensive, and supports full-text search; PostgreSQL offers stronger concurrent and multi-user operations but adds a service; a vector database adds operational cost. | SQLite with FTS5, plus local source files in an application data directory. Define repository interfaces and migrations for a future database. Verify FTS5 availability at setup. |
 | Retrieval | Lexical search is cheap, inspectable, and a strong exact-match baseline; dense embeddings can improve semantic recall but require a model, indexing, cost, and privacy choices. | Start with scoped FTS5 retrieval and evaluate it; add hybrid semantic retrieval only if measured gains justify its cost. |
 | Model and agent | Hosted APIs offer capable models but have ongoing cost and data-transfer implications; local models improve control but vary in hardware needs and quality. A full agent framework adds abstraction; a custom unbounded agent increases risk. | A small provider interface and bounded tool-calling loop with explicit limits; configure a provider only after consent. Evaluate provider/model and prompts rather than hard-coding claims about quality. |
-| Background processing | A task queue supports scale but adds infrastructure; synchronous work is simpler but can block requests. | Initially process ingestion as bounded local background work with persisted status and restart recovery; adopt a durable queue if measurements require it. |
+| Background processing | A task queue supports scale but adds infrastructure; synchronous work is simpler but can block requests. | Implement bounded synchronous ingestion and keep a durable queue as a future deployment option. |
 
 ### Data flow and boundaries
 
@@ -196,24 +228,17 @@ Run the focused automated tests with `python -m unittest discover -s tests`.
 These measurements describe only the included synthetic retrieval cases; they
 are not production quality guarantees.
 
-## Incremental roadmap and risks
+## Implemented limitations and remaining work
 
-1. **Discovery and approval:** review this scope, assumptions, stack, privacy
-   choices, and evaluation plan. No application implementation before approval.
-2. **Foundation and evaluation:** runnable local skeleton, storage/migrations,
-   scoped spaces, synthetic dataset, baseline runner, and security tests.
-3. **Ingestion and retrieval:** supported files/URLs, provenance, indexing,
-   scoped search, error handling, and retrieval baseline report.
-4. **Grounded conversations:** provider consent/configuration, citations,
-   bounded read-only tools, abstention, and end-to-end evaluation.
-5. **Memory and context:** inspectable scoped memory, compaction, deletion
-   propagation, long-context and isolation evaluations.
-6. **Hardening:** usability, backups, resource limits, threat review, repeatable
-   reports, and regression tests; improve using observed failures.
-
-Each phase keeps the application runnable, documents decisions and limitations,
-and runs relevant tests and evaluations before advancing. Major risks are
-cross-space leakage, prompt injection, SSRF, unsupported or misleading answers,
-lost provenance during compaction/deletion, provider privacy/cost, unreliable
-extraction, and unrepresentative evaluation. The controls and measurements
-above mitigate these risks but require verification during implementation.
+- Lexical FTS5 retrieval is implemented; semantic/hybrid retrieval is not.
+- Context compaction uses a rough 4-UTF-8-byte-per-token estimate plus message
+  overhead and persists extractive, lossy turn excerpts. It is not model
+  summarization and summaries remain untrusted context, not source evidence.
+- Tool calling depends on provider compatibility with the OpenAI Chat
+  Completions function schema. Unsupported provider features fail visibly.
+- The app has no accounts or sharing; spaces are logical boundaries for one
+  trusted local user.
+- URL and PDF checks are best-effort operational safeguards, not a guarantee
+  against every network or extraction edge case.
+- OCR, arbitrary browsing, code execution, autonomous writes, mobile clients,
+  and multi-user deployment remain unimplemented.

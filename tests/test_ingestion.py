@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from nexa import (
     KnowledgeStore,
@@ -12,7 +13,7 @@ from nexa import (
     ingest_file,
     ingest_text,
 )
-from nexa.ingestion import _validate_public_url
+from nexa.ingestion import _validate_public_url, ingest_url
 
 
 class IngestionTests(unittest.TestCase):
@@ -91,6 +92,27 @@ class IngestionTests(unittest.TestCase):
             _validate_public_url("file:///tmp/data.txt")
         with self.assertRaisesRegex(ValueError, "non-public"):
             _validate_public_url("http://127.0.0.1/")
+
+
+    def test_public_url_redirect_is_revalidated_before_following(self):
+        with patch(
+            "nexa.ingestion._resolve_public_url",
+            side_effect=[
+                ("https", "public.example", 443, ("203.0.113.10",)),
+                ValueError("URL host resolves to a non-public address."),
+            ],
+        ) as resolve, patch(
+            "nexa.ingestion._fetch_public_page",
+            return_value=(302, "text/html", "http://127.0.0.1/private", b""),
+        ):
+            with self.assertRaisesRegex(ValueError, "non-public|resolve"):
+                ingest_url(
+                    self.store,
+                    self.space_id,
+                    "https://public.example/article",
+                    max_redirects=1,
+                )
+        self.assertGreaterEqual(resolve.call_count, 2)
 
 
 if __name__ == "__main__":

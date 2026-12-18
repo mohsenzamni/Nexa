@@ -26,6 +26,16 @@ from .conversations import (
     GroundedConversationAgent,
     ToolCall,
 )
+from .agent import AgentAnswer, AgentService, ToolExecution
+from .providers import (
+    FakeProvider,
+    OpenAICompatibleProvider,
+    ProviderConfig,
+    ProviderError,
+    ProviderResponse,
+    ProviderToolCall,
+    create_provider,
+)
 
 __all__ = [
     "KnowledgeStore",
@@ -38,6 +48,16 @@ __all__ = [
     "GroundedAnswer",
     "GroundedConversationAgent",
     "ToolCall",
+    "AgentAnswer",
+    "AgentService",
+    "ToolExecution",
+    "ProviderConfig",
+    "ProviderError",
+    "ProviderResponse",
+    "ProviderToolCall",
+    "FakeProvider",
+    "OpenAICompatibleProvider",
+    "create_provider",
     "chunk_text",
     "extract_html_text",
     "extract_pdf_text",
