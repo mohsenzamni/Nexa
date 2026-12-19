@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexa explained from scratch</title>
+<style>
+  body { font: 16px/1.6 system-ui, sans-serif; max-width: 920px; margin: 2rem auto; padding: 0 1rem; color: #1f2933; }
+  h1 { border-bottom: 3px solid #3b6fd4; padding-bottom: .3rem; }
+  h2 { margin-top: 2.2rem; border-bottom: 1px solid #d5dbe3; padding-bottom: .2rem; }
+  h3 { margin-top: 1.4rem; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+  th, td { border: 1px solid #d5dbe3; padding: .45rem .7rem; text-align: left; vertical-align: top; }
+  th { background: #eef2f8; }
+  code { background: #eef2f8; padding: .1rem .3rem; border-radius: 4px; font-size: .92em; }
+  .box { background: #f5f8fd; border-left: 4px solid #3b6fd4; padding: .6rem 1rem; margin: 1rem 0; }
+  .warn { background: #fff7e6; border-left-color: #e0a100; }
+  ol li, ul li { margin: .3rem 0; }
+</style>
+</head>
+<body>
+
+<h1>Nexa explained from scratch</h1>
+
+<h2>What it is</h2>
+<p>Nexa is a <strong>personal knowledge assistant</strong> that runs on your computer. You put documents into
+"spaces" and then chat with an AI that answers from those documents and cites where each answer came from.</p>
+<div class="box">Think of it as your own small ChatGPT that only talks about your notes.</div>
+
+<h2>The main pieces (<code>nexa/</code>)</h2>
+<table>
+  <tr><th>File</th><th>Job</th></tr>
+  <tr><td><code>__main__.py</code></td><td>Entry point (<code>python -m nexa</code>). Sets up logging, loads config and starts the web server.</td></tr>
+  <tr><td><code>storage.py</code></td><td>The database layer (SQLite). Stores spaces, sources, chunks, conversations, summaries and memories, and does the searching.</td></tr>
+  <tr><td><code>ingestion.py</code></td><td>Turns files, text or URLs into chunks and saves them.</td></tr>
+  <tr><td><code>providers.py</code></td><td>Talks to the AI. <code>FakeProvider</code> is offline and deterministic; <code>OpenAICompatibleProvider</code> calls a real API.</td></tr>
+  <tr><td><code>agent.py</code></td><td>The "brain loop" that lets the AI use search tools safely.</td></tr>
+  <tr><td><code>web.py</code></td><td>A local HTTP server with a JSON API; it also serves the UI.</td></tr>
+  <tr><td><code>static/</code></td><td>The browser UI (<code>index.html</code>, <code>app.js</code>, <code>style.css</code>).</td></tr>
+  <tr><td><code>conversations.py</code></td><td>An older, simpler "search once, then ask" flow. The web app does not use it; it uses <code>agent.py</code>.</td></tr>
+  <tr><td><code>evaluation.py</code></td><td>Measures how good the search is, using <code>evaluation/data/retrieval-v1.json</code>.</td></tr>
+</table>
+
+<h2>Key concepts</h2>
+<ul>
+  <li><strong>Space</strong>: a named folder of knowledge. It is the isolation boundary, so searches never cross into spaces you did not select.</li>
+  <li><strong>Source</strong>: one document (text, Markdown, PDF or web page).</li>
+  <li><strong>Chunk</strong>: a piece of a source of roughly 1000 characters. Chunks are what gets searched and cited.</li>
+  <li><strong>Memory</strong>: a short fact you save yourself. It is not treated as evidence.</li>
+  <li><strong>Conversation</strong>: a chat tied to exactly one space.</li>
+</ul>
+
+<h2>Workflow, start to finish</h2>
+
+<h3>1. Startup</h3>
+<ol>
+  <li><code>python -m nexa</code> opens a private log file at <code>~/.nexa/nexa.log</code>.</li>
+  <li><code>ProviderConfig.from_env()</code> reads <code>.env</code> and environment variables
+      (<code>LLM_PROVIDER</code> is <code>fake</code> or <code>openai</code>, plus <code>LLM_API_KEY</code>,
+      <code>LLM_MODEL</code> and so on) and validates them.</li>
+  <li><code>create_server()</code> binds <strong>only to 127.0.0.1</strong>, opens the SQLite DB at
+      <code>~/.nexa/nexa.sqlite3</code>, and builds the <code>AgentService</code>.</li>
+  <li>Open <code>http://127.0.0.1:8000</code> in your browser.</li>
+</ol>
+
+<h3>2. Creating spaces and adding knowledge</h3>
+<ol>
+  <li>In the UI you create a space (<code>POST /api/spaces</code>).</li>
+  <li>You add a source in one of three ways:
+    <ul>
+      <li><strong>Text</strong>: pasted into the page.</li>
+      <li><strong>File</strong>: <code>.txt</code>, <code>.md</code> or a text-based <code>.pdf</code>. The browser base64-encodes it; the server writes a temp file, ingests it, then deletes the temp file.</li>
+      <li><strong>URL</strong>: public HTTP(S) pages only. The host must resolve to a public IP and the connection is <strong>pinned to the validated IP</strong> to stop DNS-rebinding tricks. Redirects are re-validated, and size and time are capped.</li>
+    </ul>
+  </li>
+  <li><code>chunk_text()</code> splits the text at paragraph boundaries into chunks of at most 1000 characters.</li>
+  <li><code>add_source()</code> saves the source and chunks in <strong>one transaction</strong>. SQL <strong>triggers</strong> automatically copy each chunk into an <strong>FTS5</strong> full-text index (<code>chunk_search</code>). Deleting a source cascades to its chunks and index rows.</li>
+</ol>
+
+<h3>3. Asking a question (<code>POST /api/conversations/{id}/messages</code>)</h3>
+<ol>
+  <li><code>web.py</code> checks the request:
+    <ul>
+      <li><code>Origin</code> and <code>Host</code> headers must be loopback, which blocks cross-site attacks.</li>
+      <li><code>Content-Type</code> must be JSON.</li>
+      <li>If the provider is external, <code>provider_consent</code> must be <code>true</code>, otherwise the server returns 403.</li>
+    </ul>
+  </li>
+  <li>It saves your question as a "user" turn.</li>
+  <li><code>AgentService.answer()</code> runs:
+    <ul>
+      <li><strong>Scope</strong>: reads the conversation's space. The AI cannot change it.</li>
+      <li><strong>Build messages</strong>: a system prompt saying documents, tool results and memory are untrusted data, plus the latest summary and recent turns. If the history is too big for the budget, old turns are compacted into a stored summary.</li>
+      <li><strong>The loop</strong> (max 4 iterations, 3 tool calls, 45 seconds):
+        <ol>
+          <li>The provider is called with the messages and the tool list.</li>
+          <li>If the AI answers in plain text, the loop ends.</li>
+          <li>If the AI requests a tool, only <code>search_knowledge</code> or <code>search_saved_memory</code> is allowed. Arguments must be exactly <code>{"query": "&lt;=256 chars"}</code>. The app runs the search itself, restricted to the selected space. Anything else is rejected.</li>
+          <li>The top 3 results are trimmed to the context budget and fed back as a "tool" message. Only passages actually shown to the model count as retrievable.</li>
+        </ol>
+      </li>
+      <li><strong>Search method</strong>: query words are extracted and quoted, joined with <code>OR</code>, and ranked with BM25.</li>
+    </ul>
+  </li>
+  <li><strong>Citation validation</strong> (the key trust step):
+    <ul>
+      <li>The AI is told to write <code>[chunk:ID]</code>.</li>
+      <li>Each cited ID is re-checked in the DB, in the right space, and must have been retrieved in this request.</li>
+      <li>Invalid markers are stripped out.</li>
+      <li>If searches ran but no valid citation remains, the answer is replaced with "No answer could be grounded...".</li>
+    </ul>
+  </li>
+  <li>The assistant turn is saved with its activity: grounded or not, citations, and which tools ran.</li>
+  <li>The UI shows the answer, clickable <code>[1]</code>-style citations, the cited passage text and "Searched knowledge &middot; N results".</li>
+</ol>
+
+<h3>4. Other features</h3>
+<ul>
+  <li><strong>Memories</strong>: you save them explicitly. The agent can search them, but answers based on them are labelled "not source evidence".</li>
+  <li><strong>Inspect / delete</strong>: view a source's extracted passages with their SHA-256 hash, and delete sources, conversations, memories and spaces. Citations to deleted sources show "source unavailable".</li>
+  <li><strong>Evaluation</strong>: <code>python -m nexa.evaluation</code> loads a synthetic corpus, runs labelled queries and reports recall@k, precision@k, MRR, cross-space leakage and how often it wrongly returns results for unanswerable questions. Reports include git revision metadata.</li>
+</ul>
+
+<h2>Safety principles throughout the code</h2>
+<ul>
+  <li>Spaces must be explicit; empty or unknown ones are rejected rather than widened.</li>
+  <li>Consent is required before content goes to an external AI.</li>
+  <li>Retrieved text and model output are treated as untrusted.</li>
+  <li>Tools are read-only, allowlisted and bounded.</li>
+  <li>API keys never go to logs. Logs record only categories and counts, not content.</li>
+  <li>The server is loopback-only, with strict security headers (CSP and others).</li>
+</ul>
+
+<h2>What is not there</h2>
+<div class="box warn">There are no vector or semantic embeddings (search is keyword-only), no accounts, and no
+write-capable agent tools. Spaces are logical separation, not user-level security.</div>
+
+</body>
+</html>
