@@ -6,11 +6,13 @@ import base64
 import binascii
 import ipaddress
 import json
+import logging
 import mimetypes
 from pathlib import Path
 import re
 import sqlite3
 import tempfile
+import time
 from threading import Thread
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -26,6 +28,7 @@ _MAX_REQUEST_BYTES = 36 * 1024 * 1024
 _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 _MAX_UPLOAD_BASE64_CHARS = 4 * ((_MAX_UPLOAD_BYTES + 2) // 3)
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_LOGGER = logging.getLogger(__name__)
 
 
 class NexaHTTPServer(ThreadingHTTPServer):
@@ -65,22 +68,45 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
         self._dispatch(self._delete, state_changing=True)
 
     def _dispatch(self, operation: Any, *, state_changing: bool = False) -> None:
+        started = time.monotonic()
+        self._response_status = None
+        _LOGGER.info("Request started; operation=%s", operation.__name__)
         try:
             if state_changing:
                 self._validate_origin()
             operation()
         except PermissionError as error:
+            _LOGGER.warning("Request rejected; category=permission")
             self._send_json(403, {"error": str(error)})
         except KeyError as error:
+            _LOGGER.warning("Request rejected; category=not_found")
             self._send_json(404, {"error": str(error).strip("'")})
         except FileNotFoundError as error:
+            _LOGGER.warning("Request rejected; category=not_found")
             self._send_json(404, {"error": str(error)})
         except ValueError as error:
+            _LOGGER.warning("Request rejected; category=invalid_input")
             self._send_json(400, {"error": str(error)})
         except ProviderError as error:
+            _LOGGER.warning("Request failed; category=provider")
             self._send_json(502, {"error": str(error)})
-        except (sqlite3.Error, OSError, TypeError, RuntimeError):
+        except (sqlite3.Error, OSError, TypeError, RuntimeError) as error:
+            _LOGGER.error("Request failed; category=local error_type=%s", type(error).__name__)
             self._send_json(500, {"error": "The local request failed."})
+        except Exception as error:
+            _LOGGER.error("Request failed; category=unexpected error_type=%s", type(error).__name__)
+            raise
+        finally:
+            _LOGGER.info(
+                "Request finished; operation=%s status=%s elapsed_ms=%d",
+                operation.__name__, self._response_status,
+                int((time.monotonic() - started) * 1000),
+            )
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._response_status = code
+        _LOGGER.info("Response started; status=%d", code)
+        super().send_response(code, message)
 
     def _validate_origin(self) -> None:
         fetch_site = self.headers.get("Sec-Fetch-Site", "").lower()
@@ -204,15 +230,20 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
             if action == "sources" and body.get("kind") == "text":
                 title = _required_string(body, "title", limit=500)
                 text = _required_string(body, "text", limit=DEFAULT_MAX_TEXT_BYTES)
+                _LOGGER.info("Ingestion started; kind=text")
                 result = ingest_text(
                     self.server.store, space_id, title, text, source_type="text"
                 )
+                _LOGGER.info("Ingestion finished; kind=text chunks=%d", result.chunk_count)
                 return self._send_json(201, {"ingestion": _ingestion_dict(result)})
             if action == "sources" and body.get("kind") == "url":
                 url = _required_string(body, "url", limit=4000)
+                _LOGGER.info("Ingestion started; kind=url")
                 result = ingest_url(self.server.store, space_id, url)
+                _LOGGER.info("Ingestion finished; kind=url chunks=%d", result.chunk_count)
                 return self._send_json(201, {"ingestion": _ingestion_dict(result)})
             if action == "sources" and body.get("kind") == "file":
+                _LOGGER.info("Ingestion started; kind=file")
                 return self._ingest_upload(space_id, body)
             if action == "conversations":
                 title = body.get("title")
@@ -427,6 +458,7 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
+        _LOGGER.info("Ingestion finished; kind=file chunks=%d", result.chunk_count)
         self._send_json(201, {"ingestion": _ingestion_dict(result)})
 
     def _read_json(self) -> dict[str, Any]:

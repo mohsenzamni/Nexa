@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ from typing import Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ProviderError(RuntimeError):
@@ -218,10 +222,13 @@ class OpenAICompatibleProvider:
                 else min(self._config.timeout, timeout)
             )
             if request_timeout <= 0:
+                _LOGGER.warning("Provider request skipped; category=agent_time_limit")
                 raise ProviderError("Agent request time limit reached.")
+            _LOGGER.info("Provider request started; timeout_seconds=%.1f", request_timeout)
             with urlopen(request, timeout=request_timeout) as response:
                 raw = response.read(1_000_001)
         except HTTPError as error:
+            _LOGGER.warning("Provider request failed; category=http status=%d", error.code)
             if error.code in {401, 403}:
                 raise ProviderError(
                     f"Provider authentication failed (HTTP {error.code})."
@@ -230,12 +237,16 @@ class OpenAICompatibleProvider:
                 f"Provider request failed (HTTP {error.code})."
             ) from None
         except (socket.timeout, TimeoutError) as error:
+            _LOGGER.warning("Provider request failed; category=timeout")
             raise ProviderError("Provider request timed out.") from error
         except (URLError, OSError) as error:
             if isinstance(getattr(error, "reason", None), (socket.timeout, TimeoutError)):
+                _LOGGER.warning("Provider request failed; category=timeout")
                 raise ProviderError("Provider request timed out.") from error
+            _LOGGER.warning("Provider request failed; category=connection")
             raise ProviderError("Could not connect to the configured provider.") from error
         if len(raw) > 1_000_000:
+            _LOGGER.warning("Provider response rejected; category=size_limit")
             raise ProviderError("Provider response exceeded the 1 MB limit.")
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -260,9 +271,12 @@ class OpenAICompatibleProvider:
                     )
                 )
         except (KeyError, IndexError, TypeError, ValueError, UnicodeDecodeError):
+            _LOGGER.warning("Provider response rejected; category=malformed")
             raise ProviderError("Provider returned a malformed chat response.") from None
         if not content and not calls:
+            _LOGGER.warning("Provider response rejected; category=empty")
             raise ProviderError("Provider returned neither an answer nor a tool call.")
+        _LOGGER.info("Provider response received; has_answer=%s tool_calls=%d", bool(content), len(calls))
         return ProviderResponse(content, tuple(calls))
 
 

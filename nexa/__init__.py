@@ -4,6 +4,10 @@ Storage remains the first implemented domain boundary. Higher-level product
 features should import this package rather than depending on private modules.
 """
 
+import logging
+
+logging.getLogger(__name__).addHandler(logging.NullHandler())
+
 from .storage import (
     ConversationSummary,
     ConversationTurn,

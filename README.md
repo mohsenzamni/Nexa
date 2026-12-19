@@ -30,6 +30,8 @@ For an existing installation, changing `.env.example` does not update your local
 
 Environment variables take precedence over `.env`; `.env` values are defaults only. Nexa validates provider names, URLs, key presence for `openai`, timeout (0–300 seconds), and context budget (512–100000 tokens). Non-local provider URLs must use HTTPS. The OpenAI adapter uses Chat Completions function/tool calling; compatible endpoints that do not implement this optional feature will return a visible error. Provider failures never fall back to `fake`. Keys are not printed or included in errors. `.env` and other `.env.*` files are ignored by Git; `.env.example` contains no secret.
 
+Nexa appends diagnostic events to `~/.nexa/nexa.log` (under the user profile on Windows); use `--log-file PATH` to choose another location. The startup message prints the active path. Events include request status and timing, ingestion steps, agent iterations and tool counts, and provider error categories or HTTP status codes. Thread names connect events from the same request. Logs intentionally omit request paths and bodies, prompts, tool queries, documents, provider responses, URLs, API keys, and exception details; they cannot explain every provider error. The log grows until manually removed or managed externally. Newly created log files use owner-only permissions where supported.
+
 ## End-to-end use
 
 1. Create a knowledge space, then add pasted text/Markdown, upload `.txt`, `.md`, `.markdown`, or `.pdf`, or import a public HTTP(S) page. Inspect source metadata and extracted passages; delete a source from its row. Deletion cascades to its chunks and FTS entries.

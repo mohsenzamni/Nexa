@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import re
 import time
 from typing import Sequence
@@ -17,6 +18,7 @@ MAX_TOOL_CALLS = 3
 MAX_SEARCH_RESULTS = 5
 MAX_REQUEST_SECONDS = 45.0
 _CITATION_PATTERN = re.compile(r"\[chunk:([^\]]+)\]")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -98,7 +100,9 @@ class AgentService:
             remaining = self.max_request_seconds - (time.monotonic() - started)
             if remaining <= 0:
                 errors.append("Agent request time limit reached.")
+                _LOGGER.warning("Agent stopped; category=time_limit")
                 break
+            _LOGGER.info("Agent provider step started; iteration=%d", _ + 1)
             provider_response = self.provider.complete(
                 messages,
                 _tools_schema(),
@@ -106,6 +110,10 @@ class AgentService:
             )
             retrieved.update(pending_passages)
             pending_passages.clear()
+            _LOGGER.info(
+                "Agent provider step finished; iteration=%d tool_calls=%d",
+                _ + 1, len(provider_response.tool_calls),
+            )
             if not provider_response.tool_calls:
                 break
             assistant_calls = [
@@ -128,6 +136,7 @@ class AgentService:
             )
             for call in provider_response.tool_calls:
                 if call_count >= MAX_TOOL_CALLS:
+                    _LOGGER.warning("Agent tool skipped; category=tool_call_limit")
                     errors.append("Agent tool-call limit reached.")
                     messages.append(
                         {
@@ -142,6 +151,10 @@ class AgentService:
                     call.name, call.arguments, selected_spaces
                 )
                 if execution is not None:
+                    _LOGGER.info(
+                        "Agent tool executed; tool=%s results=%d",
+                        execution.tool, execution.result_count,
+                    )
                     executions.append(execution)
                     if execution.tool == "search_knowledge":
                         source_search_used = True
@@ -149,11 +162,13 @@ class AgentService:
                     else:
                         memory_search_used = True
                 if error:
+                    _LOGGER.warning("Agent tool rejected; category=invalid_tool_or_arguments")
                     errors.append(error)
                 serialized, visible_ids, serialization_error = self._serialize_tool_result(
                     messages, tool_result
                 )
                 if serialization_error:
+                    _LOGGER.warning("Agent tool result rejected; category=context_budget")
                     errors.append(serialization_error)
                 for item in tool_result.get("passages", []):
                     if item["chunk_id"] in visible_ids:
@@ -166,6 +181,7 @@ class AgentService:
                     }
                 )
             if call_count >= MAX_TOOL_CALLS and _ + 1 == MAX_ITERATIONS:
+                _LOGGER.warning("Agent stopped; category=iteration_limit")
                 errors.append("Agent iteration limit reached.")
                 break
 
@@ -175,6 +191,7 @@ class AgentService:
             else ""
         )
         if source_search_used and not source_results_found:
+            _LOGGER.info("Agent finished; outcome=no_passages")
             return AgentAnswer(
                 "No supporting passages were found in the selected knowledge space.",
                 (),
@@ -183,6 +200,7 @@ class AgentService:
                 False,
             )
         if not response_text:
+            _LOGGER.warning("Agent finished; outcome=no_answer")
             return AgentAnswer(
                 "The agent could not complete an answer within its limits.",
                 (),
@@ -206,6 +224,7 @@ class AgentService:
         ).strip()
         citations = tuple(valid[chunk_id] for chunk_id in citation_ids)
         if source_search_used and not citations:
+            _LOGGER.warning("Agent finished; outcome=ungrounded")
             return AgentAnswer(
                 "No answer could be grounded in the retrieved passages.",
                 (),
@@ -215,6 +234,7 @@ class AgentService:
             )
         if not source_search_used and memory_search_used:
             cleaned_text = "Saved-memory context (not source evidence): " + cleaned_text
+        _LOGGER.info("Agent finished; outcome=answer grounded=%s", bool(citations))
         return AgentAnswer(
             cleaned_text,
             citations,

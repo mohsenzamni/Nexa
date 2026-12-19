@@ -1,20 +1,61 @@
 """Local HTTP workflow tests; no provider credentials or external network needed."""
 
 import base64
+import io
 import json
+import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from nexa.agent import AgentService
-from nexa.providers import FakeProvider, ProviderConfig, ProviderResponse
+from nexa.providers import (
+    FakeProvider,
+    OpenAICompatibleProvider,
+    ProviderConfig,
+    ProviderResponse,
+)
 from nexa.ingestion import IngestionResult
 from nexa.storage import KnowledgeStore
 from nexa.web import create_server
+
+
+class DiagnosticLogTests(unittest.TestCase):
+    def test_cli_writes_and_appends_private_file(self):
+        from nexa.__main__ import main
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "logs" / "nexa.log"
+            server = Mock(server_port=8000)
+            with patch("nexa.__main__.create_server", return_value=server), patch(
+                "nexa.__main__.ProviderConfig.from_env", return_value=ProviderConfig()
+            ), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(main(["--log-file", str(log_path)]), 0)
+                self.assertEqual(main(["--log-file", str(log_path)]), 0)
+            logs = log_path.read_text(encoding="utf-8")
+            self.assertEqual(logs.count("Server started; provider=fake"), 2)
+            self.assertEqual(logs.count("Server stopping"), 2)
+            if os.name == "posix":
+                self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+
+    def test_startup_error_is_logged_without_exception_details(self):
+        from nexa.__main__ import main
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "nexa.log"
+            with patch(
+                "nexa.__main__.ProviderConfig.from_env",
+                side_effect=ValueError("private-configuration"),
+            ), patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit):
+                    main(["--log-file", str(log_path)])
+            logs = log_path.read_text(encoding="utf-8")
+            self.assertIn("Server startup failed; error_type=ValueError", logs)
+            self.assertNotIn("private-configuration", logs)
 
 
 class LocalWebApplicationTests(unittest.TestCase):
@@ -56,6 +97,56 @@ class LocalWebApplicationTests(unittest.TestCase):
                 return response.status, json.loads(response.read())
         except HTTPError as error:
             return error.code, json.loads(error.read())
+
+    def test_chat_diagnostics_record_steps_without_private_content(self):
+        space = self.store.create_space("private-space-marker")
+        conversation = self.store.create_conversation(space, "private-conversation-marker")
+        with self.assertLogs("nexa", level="INFO") as captured:
+            status, _ = self.request(
+                "POST",
+                f"/api/spaces/{space}/sources",
+                {"kind": "text", "title": "private-title-marker", "text": "private-document-marker"},
+            )
+            self.assertEqual(status, 201)
+            status, _ = self.request(
+                "POST",
+                f"/api/conversations/{conversation}/messages",
+                {"question": "private-question-marker"},
+            )
+        self.assertEqual(status, 200)
+        logs = "\n".join(captured.output)
+        self.assertIn("Request started", logs)
+        self.assertIn("Ingestion finished; kind=text chunks=1", logs)
+        self.assertIn("Agent provider step started", logs)
+        self.assertIn("Agent tool executed; tool=search_knowledge", logs)
+        self.assertIn("status=200", logs)
+        for value in ("private-", conversation):
+            self.assertNotIn(value, logs)
+
+    def test_provider_http_failure_is_logged_without_error_or_request_data(self):
+        space = self.store.create_space("space")
+        conversation = self.store.create_conversation(space, "chat")
+        config = ProviderConfig("openai", "https://provider.example/v1", "test-token")
+        self.server.agent = AgentService(self.store, OpenAICompatibleProvider(config))
+        failure = HTTPError(
+            "https://provider.example/private-path", 401, "private-error", {},
+            io.BytesIO(b"private-response"),
+        )
+        with patch("nexa.providers.urlopen", side_effect=failure):
+            with self.assertLogs("nexa", level="INFO") as captured:
+                status, result = self.request(
+                    "POST",
+                    f"/api/conversations/{conversation}/messages",
+                    {"question": "private-question", "provider_consent": True},
+                )
+        self.assertEqual(status, 502)
+        self.assertIn("authentication failed", result["error"])
+        logs = "\n".join(captured.output)
+        self.assertIn("category=http status=401", logs)
+        self.assertIn("category=provider", logs)
+        self.assertIn("status=502", logs)
+        for value in ("private-", "test-token", conversation):
+            self.assertNotIn(value, logs)
 
     def test_end_to_end_space_ingestion_chat_history_and_source_deletion(self):
         status, created = self.request("POST", "/api/spaces", {"name": "Research"})
