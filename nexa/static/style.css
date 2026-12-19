@@ -121,6 +121,8 @@ button.link-button:hover { text-decoration: underline; background: transparent; 
 .message.assistant { justify-self: start; background: #f8fafb; }
 .status-label { display: inline-block; margin: .25rem 0; padding: .15rem .4rem; border-radius: 4px; background: #e8eef1; }
 .tool-record { padding: .5rem; border-radius: 5px; background: #eef4f7; font-size: .84rem; }
+.citation-link { padding: 0 .1rem; color: var(--accent-dark); background: transparent; font-weight: 650; }
+.citation-link:hover { background: transparent; text-decoration: underline; }
 .citation { margin: .55rem 0 0; padding: .65rem; border-left: 3px solid var(--accent); background: white; }
 .citation p { margin: .35rem 0 0; }
 .consent-row { display: flex; align-items: flex-start; gap: .5rem; margin: .8rem 0; font-weight: 500; }

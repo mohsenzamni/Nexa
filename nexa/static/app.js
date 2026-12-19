@@ -125,7 +125,7 @@ async function inspectSource(sourceId) {
     detail.append(element("p", `SHA-256 ${payload.source.content_hash || "unavailable"}`, "muted"));
     for (const passage of payload.passages) {
       const card = element("article", undefined, "passage");
-      card.append(element("small", `Passage ${passage.position + 1} · ${passage.id}`));
+      card.append(element("small", `Passage ${passage.position + 1}`));
       card.append(element("p", passage.text));
       detail.append(card);
     }
@@ -188,21 +188,60 @@ function renderTurns(turns) {
   history.replaceChildren();
   for (const turn of turns) {
     const bubble = element("article", undefined, `message ${turn.role}`);
-    bubble.append(element("p", turn.text));
+    const citations = turn.role === "assistant" ? turn.activity?.citations || [] : [];
+    const citationsById = new Map(citations.map((citation) => [citation.chunk_id, citation]));
+    const citationNumbers = new Map();
+    const citationCards = new Map();
+    const message = element("p");
+    if (turn.role === "assistant") {
+      let offset = 0;
+      for (const match of turn.text.matchAll(/\[chunk:([^\]]+)\]/g)) {
+        message.append(document.createTextNode(turn.text.slice(offset, match.index)));
+        const id = match[1];
+        if (!citationNumbers.has(id)) citationNumbers.set(id, citationNumbers.size + 1);
+        const number = citationNumbers.get(id);
+        if (citationsById.has(id)) {
+          const link = element("button", `[${number}]`, "citation-link");
+          link.type = "button";
+          link.setAttribute("aria-label", `View source ${number}`);
+          link.addEventListener("click", () => {
+            const card = citationCards.get(id);
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            card.focus({ preventScroll: true });
+          });
+          message.append(link);
+        } else {
+          message.append(element("span", `[${number}: source unavailable]`, "muted"));
+        }
+        offset = match.index + match[0].length;
+      }
+      message.append(document.createTextNode(turn.text.slice(offset)));
+    } else {
+      message.textContent = turn.text;
+    }
+    bubble.append(message);
     if (turn.role === "assistant" && turn.activity) {
       bubble.append(element("small", turn.activity.grounded ? "Grounded in retrieved passages" : "Not grounded in source passages", "status-label"));
       for (const tool of turn.activity.tool_executions || []) {
+        const label = {
+          search_knowledge: "Searched knowledge",
+          search_saved_memory: "Searched saved memory",
+        }[tool.tool] || "Search completed";
         const detail = element(
           "p",
-          `${tool.tool} ran · ${tool.result_count} result(s) · ${tool.result_ids.join(", ") || "no matches"}`,
+          `${label} · ${tool.result_count} result(s)`,
           "tool-record",
         );
         bubble.append(detail);
       }
-      for (const citation of turn.activity.citations || []) {
+      for (const citation of citations) {
+        if (!citationNumbers.has(citation.chunk_id)) continue;
+        const number = citationNumbers.get(citation.chunk_id);
         const cited = element("blockquote", undefined, "citation");
-        cited.append(element("strong", `${citation.title} · ${citation.chunk_id}`));
+        cited.tabIndex = -1;
+        cited.append(element("strong", `[${number}] ${citation.title}`));
         cited.append(element("p", citation.text));
+        citationCards.set(citation.chunk_id, cited);
         bubble.append(cited);
       }
       if (turn.activity.deleted_citation_count) {

@@ -35,7 +35,7 @@ Nexa appends diagnostic events to `~/.nexa/nexa.log` (under the user profile on 
 ## End-to-end use
 
 1. Create a knowledge space, then add pasted text/Markdown, upload `.txt`, `.md`, `.markdown`, or `.pdf`, or import a public HTTP(S) page. Inspect source metadata and extracted passages; delete a source from its row. Deletion cascades to its chunks and FTS entries.
-2. Create a conversation in that space and ask a question. The agent can call only `search_knowledge` and `search_saved_memory`; it records and displays tools that actually ran, their query and result IDs, and inspectable source citations. Search is always limited in application code to the conversation's single selected space.
+2. Create a conversation in that space and ask a question. The agent can call only `search_knowledge` and `search_saved_memory`; the interface displays searches that actually ran and numbered links to cited passages. If a cited source is deleted, its reference is marked unavailable. Search is always limited in application code to the conversation's single selected space.
 3. Configure `LLM_PROVIDER=openai` to use a real provider. Before an external call, check the consent box. It covers the question, recent turns and applicable conversation summary, and any passages or saved memory returned by tools; the provider also receives Nexa's instructions and tool schemas. `fake` is deterministic and offline: it quotes a retrieved passage rather than synthesizing an answer. Long passages may be truncated to fit the context budget.
 4. Save memory only by using the explicit “Save memory” action. Inspect and delete memories or conversations in the interface. Conversation summaries retain the range of turns they cover and are context only, never source evidence.
 
@@ -228,7 +228,8 @@ Run the current baseline from the repository root with
 cases, `--top-k N` to change the retrieval cutoff, and `--output PATH` to save a
 JSON report. Reports include the dataset hash, code revision, working-tree
 status, run configuration, aggregate measurements, and per-case retrieved IDs.
-Run the focused automated tests with `python -m unittest discover -s tests`.
+Run the Python tests with `python -m unittest discover -s tests` and the
+interface tests with `node --test tests/test_ui.js` (requires Node.js).
 These measurements describe only the included synthetic retrieval cases; they
 are not production quality guarantees.
 
