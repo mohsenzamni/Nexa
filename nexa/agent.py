@@ -51,13 +51,13 @@ from typing import Sequence
 
 # The leading dot means "relative import": load these names from sibling
 # modules inside the same package (the ``nexa`` folder).
-from .providers import ChatProvider, ProviderResponse
+from .providers import ChatProvider, ProviderError, ProviderResponse
 from .storage import KnowledgeStore, SearchResult
 
 
 # Module-level constants. By convention, ALL_CAPS names are meant to never
 # change. These are the hard limits that keep one request bounded.
-# Maximum number of round trips to the model in a single answer.
+# Maximum answer-loop round trips, excluding the one query translation call.
 MAX_ITERATIONS = 4
 # Maximum number of tool (search) executions across the whole request.
 MAX_TOOL_CALLS = 3
@@ -105,8 +105,8 @@ class ToolExecution:
 class AgentAnswer:
     """Final result of one agent request, returned to the caller.
 
-    ``grounded`` is True only when at least one validated citation backs the
-    answer. Fallback messages (nothing found, limits hit) are never grounded.
+    ``grounded`` is True only for a non-hybrid answer with a validated citation.
+    Citation validity does not establish claim support.
     """
 
     # The text to show the user, with invalid citation markers removed.
@@ -158,6 +158,7 @@ class AgentService:
         question: str,
         *,
         provider_consent: bool = False,
+        answer_mode: str = "legacy",
     ) -> AgentAnswer:
         """Answer one user question inside an existing conversation.
 
@@ -179,6 +180,8 @@ class AgentService:
             raise ValueError("Question must not be empty.")
         if len(question) > 20_000:
             raise ValueError("Question exceeds the 20000-character limit.")
+        if not isinstance(answer_mode, str) or answer_mode not in {"legacy", "library", "hybrid"}:
+            raise ValueError("answer_mode must be 'library' or 'hybrid'.")
         # Consent invariant: providers that send data to an external service
         # declare ``requires_consent = True``. Without explicit consent we
         # stop BEFORE any user content leaves the machine.
@@ -204,7 +207,7 @@ class AgentService:
             raise KeyError("Conversation knowledge space no longer exists.")
 
         # Build the prompt (system rules, summary, recent turns, question).
-        messages = self._messages(conversation_id, question, selected_spaces[0])
+        messages = self._messages(conversation_id, question, selected_spaces[0], answer_mode)
         # ``list[ToolExecution]`` etc. are type hints for empty lists/dicts
         # that are filled in as the loop runs.
         executions: list[ToolExecution] = []
@@ -224,6 +227,76 @@ class AgentService:
         # ``X | None`` means "either an X or None" (an optional value).
         provider_response: ProviderResponse | None = None
         call_count = 0
+        translated_query: str | None = None
+        original_query = question[:256].strip()
+
+        if answer_mode != "legacy":
+            if len(question) > 256:
+                errors.append("Cross-language search used only the first 256 characters of the question.")
+            translate = getattr(self.provider, "translate_search_query", None)
+            remaining = self.max_request_seconds - (time.monotonic() - started)
+            if not callable(translate):
+                errors.append("Cross-language query translation is unavailable with this provider.")
+            elif remaining <= 0:
+                errors.append("Cross-language query translation skipped: agent time limit reached.")
+            else:
+                try:
+                    translated_query = translate(original_query, timeout=remaining)
+                    if (
+                        not isinstance(translated_query, str)
+                        or not translated_query.strip()
+                        or len(translated_query) > 256
+                    ):
+                        raise ProviderError("Provider returned an invalid translated search query.")
+                    translated_query = translated_query.strip()
+                except ProviderError as error:
+                    errors.append(str(error))
+                    translated_query = None
+
+            if time.monotonic() - started >= self.max_request_seconds:
+                errors.append("Agent request time limit reached.")
+                return AgentAnswer(
+                    "The agent could not complete an answer within its limits.",
+                    (), (), tuple(errors), False,
+                )
+            tool_result, execution, error = self._execute_tool(
+                "search_knowledge", {"query": original_query}, selected_spaces,
+                translated_query=translated_query,
+            )
+            if error or execution is None:
+                raise RuntimeError(error or "Initial knowledge search failed.")
+            executions.append(execution)
+            source_search_used = True
+            source_results_found = bool(tool_result["passages"])
+            call_count = 1
+            _LOGGER.info(
+                "Agent tool executed; tool=%s results=%d", execution.tool, execution.result_count
+            )
+            messages.append({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "nexa-initial-search",
+                    "type": "function",
+                    "function": {
+                        "name": "search_knowledge",
+                        "arguments": json.dumps({"query": original_query}, ensure_ascii=False),
+                    },
+                }],
+            })
+            serialized, visible_ids, serialization_error = self._serialize_tool_result(
+                messages, tool_result
+            )
+            if serialization_error:
+                errors.append(serialization_error)
+            for item in tool_result["passages"]:
+                if item["chunk_id"] in visible_ids:
+                    pending_passages[str(item["chunk_id"])] = item["_result"]
+            messages.append({
+                "role": "tool",
+                "tool_call_id": "nexa-initial-search",
+                "content": serialized,
+            })
 
         # The bounded loop. ``_`` is a conventional name for a loop variable
         # whose value is (normally) ignored; here it is the iteration index
@@ -302,7 +375,9 @@ class AgentService:
                 # name/arguments are untrusted and are validated inside
                 # ``_execute_tool``; the scope comes from our own code.
                 tool_result, execution, error = self._execute_tool(
-                    call.name, call.arguments, selected_spaces
+                    call.name, call.arguments, selected_spaces,
+                    original_query=original_query if answer_mode != "legacy" else None,
+                    translated_query=translated_query,
                 )
                 if execution is not None:
                     _LOGGER.info(
@@ -355,12 +430,11 @@ class AgentService:
             if provider_response and provider_response.content
             else ""
         )
-        # Searched sources but nothing was found: do not let the model answer
-        # from imagination; return a fixed message instead.
-        if source_search_used and not source_results_found:
+        # Library-only and legacy modes abstain when no search found passages.
+        if answer_mode != "hybrid" and source_search_used and not source_results_found:
             _LOGGER.info("Agent finished; outcome=no_passages")
             return AgentAnswer(
-                "No supporting passages were found in the selected knowledge space.",
+                "No matching passages were found in the selected knowledge space.",
                 (),
                 tuple(executions),
                 tuple(errors),
@@ -404,7 +478,7 @@ class AgentService:
         citations = tuple(valid[chunk_id] for chunk_id in citation_ids)
         # Sources were searched but no valid citation survived: refuse to
         # present the answer as source-based.
-        if source_search_used and not citations:
+        if answer_mode != "hybrid" and (source_search_used or answer_mode == "library") and not citations:
             _LOGGER.warning("Agent finished; outcome=ungrounded")
             return AgentAnswer(
                 "No answer could be grounded in the retrieved passages.",
@@ -416,17 +490,30 @@ class AgentService:
         # Memory is user-saved context, not evidence; label it accordingly.
         if not source_search_used and memory_search_used:
             cleaned_text = "Saved-memory context (not source evidence): " + cleaned_text
-        _LOGGER.info("Agent finished; outcome=answer grounded=%s", bool(citations))
+        if answer_mode == "hybrid":
+            evidence_notice = (
+                "No matching passages were found in the selected knowledge space.\n\n"
+                if not source_results_found
+                else "No retrieved passages were cited.\n\n" if not citations else ""
+            )
+            cleaned_text = (
+                "Hybrid answer: may contain general model knowledge not supported by "
+                "the cited passages. Verify uncited claims.\n\n" + evidence_notice + cleaned_text
+            )
+        _LOGGER.info(
+            "Agent finished; outcome=answer grounded=%s",
+            bool(citations) and answer_mode != "hybrid",
+        )
         return AgentAnswer(
             cleaned_text,
             citations,
             tuple(executions),
             tuple(errors),
-            bool(citations),
+            bool(citations) and answer_mode != "hybrid",
         )
 
     def _messages(
-        self, conversation_id: str, question: str, space_id: str
+        self, conversation_id: str, question: str, space_id: str, answer_mode: str = "legacy"
     ) -> list[dict[str, object]]:
         """Build the list of chat messages sent to the model.
 
@@ -457,6 +544,23 @@ class AgentService:
             "are context, not source evidence. Never claim unexecuted actions. General "
             "answers need no search but are not source-grounded."
         )
+        if answer_mode == "library":
+            system += (
+                " For this request, search the selected library before answering. "
+                "Answer only using retrieved source passages and cite each factual "
+                "claim. If evidence is insufficient, say so. Answer in the language "
+                "of the user's question. Nexa runs the first search automatically; "
+                "the corresponding tool message contains its results."
+            )
+        elif answer_mode == "hybrid":
+            system += (
+                " For this request, search the selected library for relevant evidence. "
+                "Clearly distinguish claims supported by cited passages from general "
+                "model knowledge, and label general knowledge as uncited. Never imply "
+                "that general knowledge came from the library. Say when library evidence "
+                "is missing. Answer in the language of the user's question. Nexa runs "
+                "the first search automatically; its tool message contains the results."
+            )
         # ``//`` is integer (floor) division: history may use ~35% of the budget.
         history_budget = max(128, self.context_budget * 35 // 100)
         messages: list[dict[str, object]] = [{"role": "system", "content": system}]
@@ -538,7 +642,8 @@ class AgentService:
         return _fit_messages(messages, history_budget)
 
     def _execute_tool(
-        self, name: str, arguments: object, selected_spaces: Sequence[str]
+        self, name: str, arguments: object, selected_spaces: Sequence[str],
+        *, original_query: str | None = None, translated_query: str | None = None,
     ) -> tuple[dict[str, object], ToolExecution | None, str | None]:
         """Validate and run one model-requested tool call.
 
@@ -577,7 +682,26 @@ class AgentService:
             )
         if name == "search_knowledge":
             # Scoped, limited, read-only search of source passages.
-            results = self.store.search(query, selected_spaces, limit=MAX_SEARCH_RESULTS)
+            queries = list(dict.fromkeys(
+                item for item in (query, original_query, translated_query) if item
+            ))
+            scores: dict[str, float] = {}
+            by_id: dict[str, SearchResult] = {}
+            # Favor passages matching more query terms when merging ranked lists.
+            for search_query in queries:
+                terms = set(re.findall(r"[^\W_]+", search_query.casefold()))
+                for rank, result in enumerate(
+                    self.store.search(search_query, selected_spaces, limit=MAX_SEARCH_RESULTS),
+                    start=1,
+                ):
+                    by_id[result.chunk_id] = result
+                    passage_terms = set(re.findall(r"[^\W_]+", result.text.casefold()))
+                    coverage = len(terms & passage_terms) / len(terms) if terms else 0
+                    weight = 1 + coverage if len(queries) > 1 else 1
+                    scores[result.chunk_id] = scores.get(result.chunk_id, 0.0) + weight / (60 + rank)
+            results = sorted(
+                by_id.values(), key=lambda result: (-scores[result.chunk_id], result.chunk_id)
+            )[:MAX_SEARCH_RESULTS]
             # List of dicts. ``_result`` keeps the full object for citation
             # tracking; it is stripped before anything is sent to the model.
             payload = [
@@ -604,9 +728,15 @@ class AgentService:
         # Audit record of the executed call. ``item.get(key, default)`` looks
         # up a dict key and falls back to the default when it is missing, so
         # this uses ``chunk_id`` for passages and ``id`` for memories.
+        execution_arguments = {"query": query}
+        if name == "search_knowledge":
+            if original_query and original_query != query:
+                execution_arguments["original_query"] = original_query
+            if translated_query and translated_query not in {query, original_query}:
+                execution_arguments["translated_query"] = translated_query
         execution = ToolExecution(
             name,
-            {"query": query},
+            execution_arguments,
             len(payload),
             tuple(
                 str(item.get("chunk_id", item.get("id", ""))) for item in payload

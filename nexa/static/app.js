@@ -44,8 +44,8 @@ async function initialize() {
       `Provider: ${state.config.provider} · ${state.config.model}`;
     byId("consent-row").hidden = !state.config.requires_consent;
     byId("provider-disclosure").textContent = state.config.requires_consent
-      ? "The configured external provider receives the question, recent turns and applicable summary, plus any passages or saved memory returned by tools."
-      : "Fake provider is deterministic and offline; no external service receives your content.";
+      ? "The configured external provider receives the question for translation, then the question, recent turns and applicable summary, plus any passages or saved memory returned by tools."
+      : "Fake provider is deterministic and offline; it cannot translate queries or synthesize general knowledge.";
     await loadSpaces();
   } catch (error) {
     report(error.message, true);
@@ -221,7 +221,10 @@ function renderTurns(turns) {
     }
     bubble.append(message);
     if (turn.role === "assistant" && turn.activity) {
-      bubble.append(element("small", turn.activity.grounded ? "Grounded in retrieved passages" : "Not grounded in source passages", "status-label"));
+      const status = turn.activity.answer_mode === "hybrid"
+        ? "Hybrid answer: may include uncited model knowledge"
+        : turn.activity.grounded ? "Citations refer to retrieved passages" : "Not grounded in source passages";
+      bubble.append(element("small", status, "status-label"));
       for (const tool of turn.activity.tool_executions || []) {
         const label = {
           search_knowledge: "Searched knowledge",
@@ -233,6 +236,11 @@ function renderTurns(turns) {
           "tool-record",
         );
         bubble.append(detail);
+        for (const [kind, query] of Object.entries(tool.arguments || {})) {
+          if (["query", "original_query", "translated_query"].includes(kind)) {
+            bubble.append(element("p", `${kind.replaceAll("_", " ")}: ${query}`, "tool-record"));
+          }
+        }
       }
       for (const citation of citations) {
         if (!citationNumbers.has(citation.chunk_id)) continue;
@@ -446,12 +454,15 @@ byId("chat-form").addEventListener("submit", async (event) => {
       body: JSON.stringify({
         question: byId("question").value,
         provider_consent: byId("provider-consent").checked,
+        answer_mode: byId("answer-mode").value,
       }),
     });
     byId("question").value = "";
     byId("provider-consent").checked = false;
     await openConversation(state.conversationId, false);
-    report(result.grounded ? "Answer returned with retrieved citations." : "Answer returned; it is not grounded in source passages.");
+    report(result.answer_mode === "hybrid"
+      ? "Hybrid answer returned; general model knowledge may be uncited."
+      : result.grounded ? "Answer returned with retrieved citations." : "Answer returned; it is not grounded in source passages.");
   } catch (error) {
     report(error.message, true);
   } finally {

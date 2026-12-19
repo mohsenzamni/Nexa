@@ -104,3 +104,23 @@ test("marks missing citations unavailable and leaves user messages untouched", (
   assert.match(bubble.textContent, /A visible error/);
   assert.doesNotMatch(bubble.children[0].textContent, /chunk:|deleted|kept/);
 });
+
+test("labels hybrid answers and shows the actual search queries", () => {
+  const { context, history } = setup();
+  context.renderTurns([{
+    role: "assistant",
+    text: "Hybrid response",
+    activity: {
+      answer_mode: "hybrid",
+      grounded: false,
+      tool_executions: [{
+        tool: "search_knowledge",
+        result_count: 1,
+        arguments: { query: "پرسش", translated_query: "question" },
+      }],
+    },
+  }]);
+  assert.match(history.textContent, /Hybrid answer: may include uncited model knowledge/);
+  assert.match(history.textContent, /query: پرسش/);
+  assert.match(history.textContent, /translated query: question/);
+});

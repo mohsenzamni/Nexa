@@ -208,6 +208,28 @@ class LocalWebApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(renamed["space"]["name"], "Renamed research")
 
+    def test_explicit_answer_modes_are_validated_and_persisted(self):
+        space = self.store.create_space("Local")
+        conversation = self.store.create_conversation(space)
+        self.store.add_source(space, "Notes", ["Atlas budget is 100."])
+        status, _ = self.request(
+            "POST", f"/api/conversations/{conversation}/messages",
+            {"question": "Atlas budget", "answer_mode": "invalid"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(self.store.list_conversation_turns(conversation), [])
+        status, result = self.request(
+            "POST", f"/api/conversations/{conversation}/messages",
+            {"question": "Atlas budget", "answer_mode": "hybrid"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(result["answer_mode"], "hybrid")
+        self.assertFalse(result["grounded"])
+        self.assertTrue(result["citations"])
+        self.assertTrue(result["agent_errors"])
+        _, history = self.request("GET", f"/api/conversations/{conversation}")
+        self.assertEqual(history["turns"][-1]["activity"]["answer_mode"], "hybrid")
+
     def test_upload_and_explicitly_saved_memory_can_be_inspected_and_deleted(self):
         _, created = self.request("POST", "/api/spaces", {"name": "Local"})
         space_id = created["space"]["id"]

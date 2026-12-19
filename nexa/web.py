@@ -471,6 +471,9 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
             consent = body.get("provider_consent", False)
             if not isinstance(consent, bool):
                 raise ValueError("provider_consent must be a boolean.")
+            answer_mode = body.get("answer_mode", "legacy")
+            if answer_mode not in ("legacy", "library", "hybrid"):
+                raise ValueError("answer_mode must be 'library' or 'hybrid'.")
             # Privacy invariant: with an external provider, refuse to send
             # anything unless the user explicitly consented in this request.
             if self.server.agent.provider.requires_consent and not consent:
@@ -485,7 +488,7 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
             # The agent runs a bounded, read-only tool loop restricted to the
             # conversation's own knowledge space (enforced in the agent).
             answer = self.server.agent.answer(
-                conversation_id, question, provider_consent=consent
+                conversation_id, question, provider_consent=consent, answer_mode=answer_mode
             )
             # Persist the reply together with an "activity" record of what the
             # agent actually did. Only citation ids are stored (the text is
@@ -496,6 +499,7 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
                 answer.text,
                 activity={
                     "grounded": answer.grounded,
+                    "answer_mode": answer_mode,
                     "citations": [
                         {"chunk_id": item.chunk_id} for item in answer.citations
                     ],
@@ -520,6 +524,7 @@ class NexaRequestHandler(BaseHTTPRequestHandler):
                     "assistant_turn_id": assistant_turn_id,
                     "answer": answer.text,
                     "grounded": answer.grounded,
+                    "answer_mode": answer_mode,
                     "citations": [
                         {
                             "chunk_id": item.chunk_id,

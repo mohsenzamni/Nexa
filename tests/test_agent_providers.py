@@ -173,6 +173,20 @@ class ProviderConfigurationTests(unittest.TestCase):
         self.assertIn("Hello", answer.content)
         self.assertEqual(config.provider, "fake")
 
+    def test_translation_uses_only_query_and_rejects_invalid_response(self):
+        provider = OpenAICompatibleProvider(
+            ProviderConfig("openai", "https://provider.example/v1", "test-key")
+        )
+        response = {"choices": [{"message": {"content": '{"query":"solar system"}'}}]}
+        with patch("nexa.providers.urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as send:
+            self.assertEqual(provider.translate_search_query("منظومه شمسی", timeout=5), "solar system")
+        request = json.loads(send.call_args.args[0].data)
+        self.assertEqual(request["messages"][1]["content"], "منظومه شمسی")
+        self.assertNotIn("tools", request)
+        with patch.object(provider, "complete", return_value=ProviderResponse("not JSON")):
+            with self.assertRaisesRegex(ProviderError, "invalid translated"):
+                provider.translate_search_query("query", timeout=5)
+
 
 class AgentServiceTests(unittest.TestCase):
     def setUp(self):
@@ -455,6 +469,141 @@ class AgentServiceTests(unittest.TestCase):
         summaries = self.store.list_conversation_summaries(self.conversation)
         self.assertTrue(summaries)
         self.assertLessEqual(summaries[-1].turn_end, 10)
+
+    def test_bilingual_reference_queries_retrieve_and_stay_scoped(self):
+        english = self.store.add_source(
+            self.alpha, "Learning", ["Reinforcement learning trains an agent to maximize rewards."]
+        )
+        persian = self.store.add_source(
+            self.alpha, "Astronomy", ["خورشید در مرکز منظومه شمسی قرار دارد."]
+        )
+        other_source = self.store.add_source(
+            self.beta, "Other space", ["Reinforcement learning trains an agent to maximize rewards."]
+        )
+        other_chunk = self.store.list_source_chunks(other_source)[0]["id"]
+        cases = [
+            ("هدف یادگیری تقویتی چیست؟", "reinforcement learning agent maximize rewards", english),
+            ("What is at the center of the solar system?", "خورشید مرکز منظومه شمسی", persian),
+            ("عامل چگونه پاداش خود را بیشینه می‌کند؟", "reinforcement learning agent rewards", english),
+            ("آیا کتاب درباره زنبور عسل است؟", "honeybee hive", None),
+        ]
+
+        class ReferenceTranslator(FakeProvider):
+            def __init__(self, translation):
+                self.translation = translation
+
+            def translate_search_query(self, query, *, timeout):
+                return self.translation
+
+        baseline = self.store.search(cases[0][0], [self.alpha])
+        self.assertNotIn(english, [result.source_id for result in baseline])
+        for question, translation, expected_source in cases:
+            with self.subTest(question=question):
+                answer = AgentService(self.store, ReferenceTranslator(translation)).answer(
+                    self.conversation, question, answer_mode="library"
+                )
+                execution = answer.tool_executions[0]
+                self.assertEqual(execution.arguments["query"], question)
+                self.assertEqual(execution.arguments["translated_query"], translation)
+                self.assertNotIn(other_chunk, execution.result_ids)
+                self.assertEqual(len(execution.result_ids), len(set(execution.result_ids)))
+                if expected_source:
+                    self.assertTrue(answer.grounded)
+                    self.assertEqual(answer.citations[0].source_id, expected_source)
+                    self.assertEqual(answer.citations[0].space_id, self.alpha)
+                else:
+                    self.assertFalse(answer.grounded)
+                    self.assertEqual(answer.citations, ())
+
+    def test_library_requires_citation_and_hybrid_labels_general_answer(self):
+        class Translator(ScriptedProvider):
+            def translate_search_query(self, query, *, timeout):
+                return "unmatched-translation"
+
+        library = AgentService(
+            self.store, Translator([ProviderResponse("Uncited model answer.")])
+        ).answer(self.conversation, "unmatched question", answer_mode="library")
+        self.assertFalse(library.grounded)
+        self.assertNotIn("Uncited model answer", library.text)
+        hybrid = AgentService(
+            self.store, Translator([ProviderResponse("General answer.")])
+        ).answer(self.conversation, "unmatched question", answer_mode="hybrid")
+        self.assertFalse(hybrid.grounded)
+        self.assertIn("Hybrid answer", hybrid.text)
+        self.assertIn("General answer.", hybrid.text)
+        self.assertEqual(hybrid.tool_executions[0].result_count, 0)
+
+    def test_hybrid_citation_does_not_mark_entire_answer_grounded(self):
+        chunk_id = self.store.search("Atlas budget", [self.alpha])[0].chunk_id
+        provider = ScriptedProvider([ProviderResponse(f"Library fact [chunk:{chunk_id}]. General fact.")])
+        answer = AgentService(self.store, provider).answer(
+            self.conversation, "Atlas budget", answer_mode="hybrid"
+        )
+        self.assertEqual(answer.citations[0].chunk_id, chunk_id)
+        self.assertFalse(answer.grounded)
+        self.assertIn("general model knowledge", answer.text)
+        self.assertTrue(answer.errors)  # This provider cannot translate.
+
+    def test_hybrid_drops_out_of_scope_citations(self):
+        beta_id = self.store.search("Atlas budget", [self.beta])[0].chunk_id
+        provider = ScriptedProvider([ProviderResponse(f"Claim [chunk:{beta_id}].")])
+        answer = AgentService(self.store, provider).answer(
+            self.conversation, "Atlas budget", answer_mode="hybrid"
+        )
+        self.assertEqual(answer.citations, ())
+        self.assertNotIn(beta_id, answer.text)
+        self.assertIn("No retrieved passages were cited", answer.text)
+
+    def test_translation_failure_is_visible_and_original_search_still_runs(self):
+        class FailingTranslator(FakeProvider):
+            def translate_search_query(self, query, *, timeout):
+                raise ProviderError("Translation failed.")
+
+        answer = AgentService(self.store, FailingTranslator()).answer(
+            self.conversation, "Atlas budget", answer_mode="library"
+        )
+        self.assertTrue(answer.grounded)
+        self.assertIn("Translation failed.", answer.errors)
+        self.assertEqual(answer.tool_executions[0].arguments, {"query": "Atlas budget"})
+
+    def test_translation_waits_for_explicit_provider_consent(self):
+        class External(FakeProvider):
+            requires_consent = True
+
+            def translate_search_query(self, query, *, timeout):
+                raise AssertionError("translation must not run")
+
+        with self.assertRaises(PermissionError):
+            AgentService(self.store, External()).answer(
+                self.conversation, "Atlas budget", answer_mode="library"
+            )
+
+    def test_external_provider_translates_then_answers_from_scoped_passages(self):
+        chunk_id = self.store.search("Atlas budget", [self.alpha])[0].chunk_id
+        translation = {"choices": [{"message": {"content": '{"query":"Atlas budget"}'}}]}
+        final = {"choices": [{"message": {"content": f"بودجه ۱۰۰ است. [chunk:{chunk_id}]"}}]}
+        provider = OpenAICompatibleProvider(
+            ProviderConfig("openai", "https://provider.example/v1", "test-key")
+        )
+        with patch(
+            "nexa.providers.urlopen",
+            side_effect=[
+                io.BytesIO(json.dumps(translation).encode()),
+                io.BytesIO(json.dumps(final).encode()),
+            ],
+        ) as send:
+            answer = AgentService(self.store, provider).answer(
+                self.conversation, "بودجه چیست؟", provider_consent=True, answer_mode="library"
+            )
+        self.assertTrue(answer.grounded)
+        self.assertEqual(answer.citations[0].chunk_id, chunk_id)
+        self.assertEqual(answer.tool_executions[0].arguments["translated_query"], "Atlas budget")
+        first_request = json.loads(send.call_args_list[0].args[0].data)
+        self.assertEqual(len(first_request["messages"]), 2)
+        self.assertNotIn("Atlas budget is 100", json.dumps(first_request))
+        second_request = json.loads(send.call_args_list[1].args[0].data)
+        self.assertIn("Atlas budget is 100", json.dumps(second_request))
+        self.assertNotIn("Atlas budget is 900", json.dumps(second_request))
 
 
 if __name__ == "__main__":

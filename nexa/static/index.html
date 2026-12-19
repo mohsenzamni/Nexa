@@ -77,9 +77,15 @@
           <form id="chat-form">
             <label for="question">Your question</label>
             <textarea id="question" rows="3" maxlength="20000" required></textarea>
+            <label for="answer-mode">Answer mode</label>
+            <select id="answer-mode">
+              <option value="library">Library only — use cited passages</option>
+              <option value="hybrid">Hybrid — library and general model knowledge</option>
+            </select>
+            <p class="muted">Hybrid answers can include uncited model knowledge. Citations identify retrieved passages, not verified support for every claim.</p>
             <label id="consent-row" class="consent-row" hidden>
               <input id="provider-consent" type="checkbox">
-              I consent to send this question, recent conversation context, and any retrieved passages to the configured external provider.
+              I consent to send this question for translation and, with recent conversation context and any retrieved passages or saved memory, to the configured external provider.
             </label>
             <p id="provider-disclosure" class="muted"></p>
             <button type="submit">Send question</button>
